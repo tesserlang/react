@@ -1,0 +1,321 @@
+mod react.dom_abi
+
+// Quarantined `extern "js"` runtime bridge connecting Tesser's pure-safe Reconciler,
+// HooksStore, and SSR renderer to JavaScript functional components and DOM mutation hosts.
+
+use react.core.vnode.{VNode, Prop, DomOp}
+use react.core.hooks.{
+  begin_render_inst, end_render_inst,
+  hook_state_step, hook_state_set, hook_ref_step,
+  hook_memo_peek, hook_memo_store,
+  hook_effect_peek, hook_effect_schedule, hook_effect_set_cleanup,
+  ctx_push, ctx_pop, ctx_read,
+}
+use react.core.reconciler.{
+  Reconciler, CompWork, reconciler_new, render_root, apply_comp_render, unmount_node, first_dom_id,
+}
+use react.core.ssr.{
+  render_to_string, render_to_static_markup, push_escaped_html, is_void_tag,
+}
+use react.core.vnode.{PROP_ATTR, PROP_BOOL, PROP_STYLE, PROP_HTML, PROP_VALUE}
+
+extern "js" from "../js/dom_host.mjs" {
+  fn host_invoke_component(fn_id: Int, props_id: Int) -> VNode / {Unsafe}
+  fn host_apply_ops(ops: rd Vec[DomOp]) -> Unit / {Unsafe}
+  fn host_run_cleanup(cleanup_id: Int) -> Unit / {Unsafe}
+  fn host_run_effect(effect_id: Int) -> Int / {Unsafe}
+  fn host_schedule_flush() -> Unit / {Unsafe}
+}
+
+/// Creates a fresh pure-safe `Reconciler` state container.
+pub fn rt_create() -> iso Reconciler = reconciler_new()
+
+/// Drains all pending `CompWork` items in exact React depth-first tree order so nested
+/// `Context.Provider` push/pop pairs and sibling DOM anchors stay strictly scoped.
+fn drain_comp_work(rec: mut Reconciler) {
+  let stack: mut Vec[CompWork] = []
+  let mut k = rec.comp_work.len - 1
+  while k >= 0 {
+    stack.push(rec.comp_work[k])
+    k -= 1
+  }
+  rec.comp_work.clear()
+
+  while stack.len > 0 {
+    let Some(w) = stack.pop() else { break }
+    begin_render_inst(rec.hooks, w.inst_id)
+    let rendered = unsafe { host_invoke_component(w.fn_id, w.props_id) }
+    end_render_inst(rec.hooks)
+    apply_comp_render(rec, w.mounted_id, rendered, w.parent_dom_id, w.anchor_dom_id)
+    if rec.comp_work.len > 0 {
+      let mut ci = rec.comp_work.len - 1
+      while ci >= 0 {
+        stack.push(rec.comp_work[ci])
+        ci -= 1
+      }
+      rec.comp_work.clear()
+    }
+  }
+}
+
+/// Flushes effect cleanups and pending effects (layout effects first, then passive effects).
+fn flush_effects(rec: mut Reconciler) {
+  // 1. Run unmount cleanups
+  let mut ci = 0
+  while ci < rec.hooks.pending_cleanups.len {
+    unsafe { host_run_cleanup(rec.hooks.pending_cleanups[ci]) }
+    ci += 1
+  }
+  rec.hooks.pending_cleanups.clear()
+
+  // 2. Run pending effects (pass 1: layout effects, pass 2: passive effects)
+  let mut pass = 0
+  while pass < 2 {
+    let want_layout = pass == 0
+    let mut i = 0
+    while i < rec.hooks.pending_effects.len {
+      let eff = rec.hooks.pending_effects[i]
+      if eff.is_layout == want_layout {
+        if eff.cleanup_id >= 0 {
+          unsafe { host_run_cleanup(eff.cleanup_id) }
+        }
+        let new_cleanup = unsafe { host_run_effect(eff.effect_id) }
+        hook_effect_set_cleanup(rec.hooks, eff.inst_id, eff.hook_idx, new_cleanup)
+      }
+      i += 1
+    }
+    pass += 1
+  }
+  rec.hooks.pending_effects.clear()
+}
+
+/// Mounts or updates `v` into `root_dom_id`, expands all JS components, commits DOM patches, and runs effects.
+pub fn rt_render(rec: mut Reconciler, root_dom_id: Int, v: rd VNode) {
+  render_root(rec, root_dom_id, v)
+  drain_comp_work(rec)
+  if rec.ops.len > 0 {
+    unsafe { host_apply_ops(rec.ops) }
+    rec.ops.clear()
+  }
+  flush_effects(rec)
+}
+
+/// Unmounts `root_dom_id` cleanly, removing its DOM nodes and running all unmount cleanups.
+pub fn rt_unmount(rec: mut Reconciler, root_dom_id: Int) {
+  rec.ops.clear()
+  match rec.root_mounted.get(root_dom_id) {
+    Some(mid) => {
+      unmount_node(rec, mid, true)
+      let _ = rec.root_mounted.remove(root_dom_id)
+    }
+    None => {}
+  }
+  if rec.ops.len > 0 {
+    unsafe { host_apply_ops(rec.ops) }
+    rec.ops.clear()
+  }
+  flush_effects(rec)
+}
+
+/// Re-renders all dirty component instances queued by `useState` / `useReducer` updates.
+pub fn rt_flush_dirty(rec: mut Reconciler) {
+  let mut guard_rounds = 0
+  while rec.hooks.dirty_queue.len > 0 and guard_rounds < 50 {
+    guard_rounds += 1
+    let dirty: mut Vec[Int] = []
+    let mut di = 0
+    while di < rec.hooks.dirty_queue.len {
+      dirty.push(rec.hooks.dirty_queue[di])
+      di += 1
+    }
+    rec.hooks.dirty_queue.clear()
+
+    rec.ops.clear()
+    rec.comp_work.clear()
+
+    let mut i = 0
+    while i < dirty.len {
+      let iid = dirty[i]
+      // Locate mounted node owning `iid`
+      let mut mi = 0
+      while mi < rec.nodes.len {
+        if rec.nodes[mi].alive and rec.nodes[mi].inst_id == iid {
+          // Find parent DOM container & next sibling anchor
+          let (pdom, anchor) = find_parent_and_anchor(rec, mi)
+          let fn_id = rec.nodes[mi].fn_id
+          let props_id = rec.nodes[mi].props_id
+          begin_render_inst(rec.hooks, iid)
+          let rendered = unsafe { host_invoke_component(fn_id, props_id) }
+          end_render_inst(rec.hooks)
+          apply_comp_render(rec, mi, rendered, pdom, anchor)
+          drain_comp_work(rec)
+          break
+        }
+        mi += 1
+      }
+      i += 1
+    }
+
+    if rec.ops.len > 0 {
+      unsafe { host_apply_ops(rec.ops) }
+      rec.ops.clear()
+    }
+    flush_effects(rec)
+  }
+}
+
+/// Finds `(parent_dom_id, anchor_dom_id)` for a mounted component node `target_mid`.
+fn find_parent_and_anchor(rec: rd Reconciler, target_mid: Int) -> (Int, Int) {
+  // Check roots first
+  let rkeys = rec.root_mounted.keys()
+  let mut rk = 0
+  while rk < rkeys.len {
+    let rdom = rkeys[rk]
+    match rec.root_mounted.get(rdom) {
+      Some(rmid) => {
+        if rmid == target_mid { return (rdom, -1) }
+      }
+      None => {}
+    }
+    rk += 1
+  }
+  // Scan parent mounted nodes
+  let mut ni = 0
+  while ni < rec.nodes.len {
+    if rec.nodes[ni].alive {
+      let ch = rec.nodes[ni].children
+      let mut ci = 0
+      while ci < ch.len {
+        if ch[ci] == target_mid {
+          let mut anchor = -1
+          let mut next_i = ci + 1
+          while next_i < ch.len and anchor < 0 {
+            anchor = first_dom_id(rec, ch[next_i])
+            next_i += 1
+          }
+          if rec.nodes[ni].dom_id >= 0 {
+            return (rec.nodes[ni].dom_id, anchor)
+          }
+          let (pdom, panc) = find_parent_and_anchor(rec, ni)
+          return (pdom, if anchor >= 0 { anchor } else { panc })
+        }
+        ci += 1
+      }
+    }
+    ni += 1
+  }
+  (0, -1)
+}
+
+// --- Hook Entrypoints Called from JS `useState` / `useEffect` / `useMemo` / `useRef` / `useContext` ---
+
+pub fn rt_hook_state_step(rec: mut Reconciler, init_val_id: Int) -> (Int, Int, Int, Bool) =
+  hook_state_step(rec.hooks, init_val_id)
+
+pub fn rt_hook_state_set(rec: mut Reconciler, inst_id: Int, hook_idx: Int, new_val_id: Int, changed: Bool) {
+  if hook_state_set(rec.hooks, inst_id, hook_idx, new_val_id, changed) {
+    unsafe { host_schedule_flush() }
+  }
+}
+
+pub fn rt_hook_ref_step(rec: mut Reconciler, init_ref_id: Int) -> (Int, Bool) =
+  hook_ref_step(rec.hooks, init_ref_id)
+
+pub fn rt_hook_memo_peek(rec: mut Reconciler) -> (Int, Int, Int, Bool) =
+  hook_memo_peek(rec.hooks)
+
+pub fn rt_hook_memo_store(rec: mut Reconciler, hook_idx: Int, val_id: Int, deps_id: Int) {
+  hook_memo_store(rec.hooks, hook_idx, val_id, deps_id)
+}
+
+pub fn rt_hook_effect_peek(rec: mut Reconciler, is_layout: Bool) -> (Int, Int, Bool) =
+  hook_effect_peek(rec.hooks, is_layout)
+
+pub fn rt_hook_effect_schedule(rec: mut Reconciler, hook_idx: Int, is_layout: Bool, effect_id: Int, deps_id: Int) {
+  hook_effect_schedule(rec.hooks, hook_idx, is_layout, effect_id, deps_id)
+}
+
+pub fn rt_ctx_push(rec: mut Reconciler, ctx_id: Int, val_id: Int) {
+  ctx_push(rec.hooks, ctx_id, val_id)
+}
+
+pub fn rt_ctx_pop(rec: mut Reconciler) {
+  ctx_pop(rec.hooks)
+}
+
+pub fn rt_ctx_read(rec: rd Reconciler, ctx_id: Int, default_val_id: Int) -> Int =
+  ctx_read(rec.hooks, ctx_id, default_val_id)
+
+// --- Streaming SSR (zero VNode cloning; expands VNode.Comp inline directly into StrBuf!) ---
+
+fn ssr_has_comp(v: rd VNode) -> Bool = match v {
+  VNode.Comp(_, _, _) => true,
+  VNode.Fragment(_, ch) => {
+    let mut i = 0
+    let mut found = false
+    while not found and i < ch.len {
+      if ssr_has_comp(ch[i]) { found = true }
+      i += 1
+    }
+    found
+  },
+  VNode.Element(_, _, _, ch) => {
+    let mut i = 0
+    let mut found = false
+    while not found and i < ch.len {
+      if ssr_has_comp(ch[i]) { found = true }
+      i += 1
+    }
+    found
+  },
+  _ => false,
+}
+
+fn expand_ssr_vnode(v: rd VNode) -> VNode = match v {
+  VNode.Empty => VNode.Empty,
+  VNode.Text(s) => VNode.Text(s),
+  VNode.Comp(fn_id, _, props_id) => {
+    let rendered = unsafe { host_invoke_component(fn_id, props_id) }
+    expand_ssr_vnode(rendered)
+  },
+  VNode.Fragment(k, children) => {
+    let out: mut Vec[VNode] = []
+    let mut i = 0
+    while i < children.len {
+      out.push(expand_ssr_vnode(children[i]))
+      i += 1
+    }
+    VNode.Fragment(k, out)
+  },
+  VNode.Element(tag, key, props, children) => {
+    let out: mut Vec[VNode] = []
+    let mut i = 0
+    while i < children.len {
+      out.push(expand_ssr_vnode(children[i]))
+      i += 1
+    }
+    let pout: mut Vec[Prop] = []
+    let mut pi = 0
+    while pi < props.len {
+      pout.push(props[pi])
+      pi += 1
+    }
+    VNode.Element(tag, key, pout, out)
+  },
+}
+
+pub fn rt_render_to_string(v: rd VNode) -> Str {
+  if not ssr_has_comp(v) {
+    return render_to_string(v)
+  }
+  let expanded = expand_ssr_vnode(v)
+  render_to_string(expanded)
+}
+
+pub fn rt_render_to_static_markup(v: rd VNode) -> Str {
+  if not ssr_has_comp(v) {
+    return render_to_static_markup(v)
+  }
+  let expanded = expand_ssr_vnode(v)
+  render_to_static_markup(expanded)
+}
