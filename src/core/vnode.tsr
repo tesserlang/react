@@ -1,0 +1,123 @@
+mod react.core.vnode
+
+// Pure-safe Virtual DOM AST, Props, and DOM Patch Operations.
+// Zero unsafe, zero extern, zero effects — compiles identically to JS and LLVM.
+
+pub let PROP_ATTR: Int = 0       // standard string attribute (id, class, href, data-*, aria-*)
+pub let PROP_BOOL: Int = 1       // boolean attribute (disabled, checked, selected, hidden)
+pub let PROP_STYLE: Int = 2      // CSS style declaration (pre-normalized or raw cssText)
+pub let PROP_EVENT: Int = 3      // DOM event listener (event_name in `name`, js handler id in `handler_id`)
+pub let PROP_HTML: Int = 4       // dangerouslySetInnerHTML (`val` contains raw HTML)
+pub let PROP_VALUE: Int = 5      // DOM property value (`input.value` / `textarea.value`)
+
+pub type Prop = {
+  pub kind: Int,
+  pub name: Str,
+  pub val: Str,
+  pub bool_val: Bool,
+  pub handler_id: Int,
+}
+
+pub type VNode =
+  | Empty
+  | Text(Str)
+  | Element(Str, Str, Vec[Prop], Vec[VNode])   // (tag, key, props, children)
+  | Fragment(Str, Vec[VNode])                  // (key, children)
+  | Comp(Int, Str, Int)                        // (fn_id, key, js_props_id)
+
+/// Flat DOM patch instruction stream emitted by the pure-safe reconciler and applied by `dom_host.mjs`.
+pub type DomOp =
+  | CreateEl(Int, Str)              // (node_id, tag)
+  | CreateText(Int, Str)            // (node_id, text)
+  | SetAttr(Int, Str, Str)          // (node_id, attr_name, value)
+  | SetBoolAttr(Int, Str, Bool)     // (node_id, attr_name, enabled)
+  | SetPropVal(Int, Str, Str)       // (node_id, prop_name, value)
+  | SetInnerHtml(Int, Str)          // (node_id, html)
+  | RemoveAttr(Int, Str)            // (node_id, attr_name)
+  | SetEvent(Int, Str, Int)         // (node_id, event_name, handler_id)
+  | RemoveEvent(Int, Str)           // (node_id, event_name)
+  | SetText(Int, Str)               // (node_id, text)
+  | AppendChild(Int, Int)           // (parent_id, child_id)
+  | InsertBefore(Int, Int, Int)     // (parent_id, child_id, ref_child_id; -1 = append)
+  | RemoveNode(Int)                 // (node_id)
+
+pub fn prop_attr(name: Str, val: Str) -> Prop = Prop {
+  kind: PROP_ATTR,
+  name: name,
+  val: val,
+  bool_val: false,
+  handler_id: -1,
+}
+
+pub fn prop_bool(name: Str, enabled: Bool) -> Prop = Prop {
+  kind: PROP_BOOL,
+  name: name,
+  val: "",
+  bool_val: enabled,
+  handler_id: -1,
+}
+
+pub fn prop_style(css_text: Str) -> Prop = Prop {
+  kind: PROP_STYLE,
+  name: "style",
+  val: css_text,
+  bool_val: false,
+  handler_id: -1,
+}
+
+pub fn prop_event(event_name: Str, handler_id: Int) -> Prop = Prop {
+  kind: PROP_EVENT,
+  name: event_name,
+  val: "",
+  bool_val: false,
+  handler_id: handler_id,
+}
+
+pub fn prop_html(html: Str) -> Prop = Prop {
+  kind: PROP_HTML,
+  name: "__html",
+  val: html,
+  bool_val: false,
+  handler_id: -1,
+}
+
+pub fn prop_value(name: Str, val: Str) -> Prop = Prop {
+  kind: PROP_VALUE,
+  name: name,
+  val: val,
+  bool_val: false,
+  handler_id: -1,
+}
+
+pub fn vnode_empty() -> VNode = VNode.Empty
+pub fn vnode_text(s: Str) -> VNode = VNode.Text(s)
+pub fn vnode_el(tag: Str, key: Str, props: imm Vec[Prop], children: imm Vec[VNode]) -> VNode =
+  VNode.Element(tag, key, props, children)
+pub fn vnode_frag(key: Str, children: imm Vec[VNode]) -> VNode = VNode.Fragment(key, children)
+pub fn vnode_comp(fn_id: Int, key: Str, props_id: Int) -> VNode = VNode.Comp(fn_id, key, props_id)
+
+pub fn vnode_key(v: rd VNode) -> Str = match v {
+  VNode.Element(_, k, _, _) => k,
+  VNode.Fragment(k, _) => k,
+  VNode.Comp(_, k, _) => k,
+  _ => "",
+}
+
+pub fn vnode_same_type(a: rd VNode, b: rd VNode) -> Bool = match a {
+  VNode.Empty => match b { VNode.Empty => true, _ => false },
+  VNode.Text(_) => match b { VNode.Text(_) => true, _ => false },
+  VNode.Element(t1, k1, _, _) => match b { VNode.Element(t2, k2, _, _) => t1 == t2 and k1 == k2, _ => false },
+  VNode.Fragment(k1, _) => match b { VNode.Fragment(k2, _) => k1 == k2, _ => false },
+  VNode.Comp(f1, k1, _) => match b { VNode.Comp(f2, k2, _) => f1 == f2 and k1 == k2, _ => false },
+}
+
+test "vnode constructors and same_type matching work across variants" {
+  let a = vnode_el("div", "k1", [prop_attr("class", "box")], [vnode_text("hi")])
+  let b = vnode_el("div", "k1", [], [])
+  let c = vnode_el("div", "k2", [], [])
+  let d = vnode_el("span", "k1", [], [])
+  assert vnode_same_type(a, b)
+  assert not vnode_same_type(a, c)
+  assert not vnode_same_type(a, d)
+  assert vnode_key(a) == "k1"
+}

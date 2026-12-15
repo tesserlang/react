@@ -1,0 +1,12 @@
+[package]
+name = "tesser-react"
+version = "0.1.0"
+default_target = "js"
+allow_effects = []
+allow_unsafe = false
+allow_extern = []
+
+[modules."react.dom_abi"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = ["js"]

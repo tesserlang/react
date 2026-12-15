@@ -1,0 +1,305 @@
+mod react.core.hooks
+
+// Pure-safe React Hooks & Component Instance State Store.
+// Supports useState, useReducer, useMemo, useCallback, useRef, useEffect, useLayoutEffect,
+// useContext, dirty-component batching, and unmount cleanup queues.
+// Values are referenced by opaque integer IDs (`val_id`) owned by the host runtime so
+// JavaScript components can store arbitrary JS values while keeping this core 100% pure safe.
+
+pub let HOOK_STATE: Int = 1
+pub let HOOK_REF: Int = 2
+pub let HOOK_MEMO: Int = 3
+pub let HOOK_EFFECT: Int = 4
+pub let HOOK_LAYOUT_EFFECT: Int = 5
+
+pub type HookSlot = {
+  pub kind: Int,
+  pub val_id: Int,          // state value id, ref object id, memoized value id, or effect fn id
+  pub cleanup_id: Int,      // effect cleanup fn id (-1 if none)
+  pub deps_ver: Int,        // monotonic deps generation / js deps handle id (-1 = always run)
+  pub effect_dirty: Bool,
+}
+
+pub type PendingEffect = {
+  pub inst_id: Int,
+  pub hook_idx: Int,
+  pub is_layout: Bool,
+  pub cleanup_id: Int,
+  pub effect_id: Int,
+}
+
+pub type ContextEntry = {
+  pub ctx_id: Int,
+  pub val_id: Int,
+}
+
+pub type CompInstance = {
+  pub alive: Bool,
+  pub fn_id: Int,
+  pub hooks: Vec[HookSlot],
+  pub dirty: Bool,
+}
+
+pub type HooksStore = {
+  pub instances: Vec[CompInstance],
+  pub free_insts: Vec[Int],
+  pub active_inst: Int,        // currently rendering component instance (-1 if none)
+  pub cursor: Int,             // current hook index within active_inst
+  pub dirty_queue: Vec[Int],
+  pub pending_effects: Vec[PendingEffect],
+  pub pending_cleanups: Vec[Int],
+  pub ctx_stack: Vec[ContextEntry],
+}
+
+pub fn empty_hook_slot() -> HookSlot = HookSlot {
+  kind: 0,
+  val_id: -1,
+  cleanup_id: -1,
+  deps_ver: -1,
+  effect_dirty: false,
+}
+
+pub fn empty_comp_instance() -> CompInstance = CompInstance {
+  alive: false,
+  fn_id: -1,
+  hooks: [],
+  dirty: false,
+}
+
+pub fn hooks_store_new() -> iso HooksStore = HooksStore {
+  instances: [],
+  free_insts: [],
+  active_inst: -1,
+  cursor: 0,
+  dirty_queue: [],
+  pending_effects: [],
+  pending_cleanups: [],
+  ctx_stack: [],
+}
+
+pub fn inst_alloc(st: mut HooksStore, fn_id: Int) -> Int {
+  let id = match st.free_insts.pop() {
+    Some(s) => s
+    None => {
+      let s = st.instances.len
+      st.instances.push(empty_comp_instance())
+      s
+    }
+  }
+  if id >= 0 and id < st.instances.len {
+    st.instances[id].alive = true
+    st.instances[id].fn_id = fn_id
+    st.instances[id].hooks.clear()
+    st.instances[id].dirty = false
+  }
+  id
+}
+
+/// Unmounts a component instance and queues all active effect cleanups.
+pub fn inst_unmount(st: mut HooksStore, inst_id: Int) {
+  if inst_id < 0 or inst_id >= st.instances.len { return }
+  if not st.instances[inst_id].alive { return }
+  let mut i = 0
+  while i < st.instances[inst_id].hooks.len {
+    let h = st.instances[inst_id].hooks[i]
+    if (h.kind == HOOK_EFFECT or h.kind == HOOK_LAYOUT_EFFECT) and h.cleanup_id >= 0 {
+      st.pending_cleanups.push(h.cleanup_id)
+    }
+    i += 1
+  }
+  st.instances[inst_id].alive = false
+  st.instances[inst_id].fn_id = -1
+  st.instances[inst_id].hooks.clear()
+  st.instances[inst_id].dirty = false
+  st.free_insts.push(inst_id)
+}
+
+pub fn begin_render_inst(st: mut HooksStore, inst_id: Int) {
+  st.active_inst = inst_id
+  st.cursor = 0
+  if inst_id >= 0 and inst_id < st.instances.len {
+    st.instances[inst_id].dirty = false
+  }
+}
+
+pub fn end_render_inst(st: mut HooksStore) {
+  st.active_inst = -1
+  st.cursor = 0
+}
+
+/// `useState` / `useReducer` slot lookup.
+/// Returns `(inst_id, hook_idx, current_val_id, is_first_mount)`.
+pub fn hook_state_step(st: mut HooksStore, init_val_id: Int) -> (Int, Int, Int, Bool) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return (-1, -1, init_val_id, true) }
+  let idx = st.cursor
+  st.cursor += 1
+  if idx >= st.instances[iid].hooks.len {
+    st.instances[iid].hooks.push(HookSlot {
+      kind: HOOK_STATE,
+      val_id: init_val_id,
+      cleanup_id: -1,
+      deps_ver: -1,
+      effect_dirty: false,
+    })
+    return (iid, idx, init_val_id, true)
+  }
+  (iid, idx, st.instances[iid].hooks[idx].val_id, false)
+}
+
+/// Updates a state hook slot and marks the component dirty if `new_val_id != old_val_id`.
+/// Returns `true` if a re-render should be scheduled.
+pub fn hook_state_set(st: mut HooksStore, inst_id: Int, hook_idx: Int, new_val_id: Int, changed: Bool) -> Bool {
+  if inst_id < 0 or inst_id >= st.instances.len { return false }
+  if not st.instances[inst_id].alive { return false }
+  if hook_idx < 0 or hook_idx >= st.instances[inst_id].hooks.len { return false }
+  st.instances[inst_id].hooks[hook_idx].val_id = new_val_id
+  if not changed { return false }
+  if not st.instances[inst_id].dirty {
+    st.instances[inst_id].dirty = true
+    st.dirty_queue.push(inst_id)
+  }
+  true
+}
+
+/// `useRef` slot lookup. Returns `(val_id, is_first_mount)`.
+pub fn hook_ref_step(st: mut HooksStore, init_ref_id: Int) -> (Int, Bool) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return (init_ref_id, true) }
+  let idx = st.cursor
+  st.cursor += 1
+  if idx >= st.instances[iid].hooks.len {
+    st.instances[iid].hooks.push(HookSlot {
+      kind: HOOK_REF,
+      val_id: init_ref_id,
+      cleanup_id: -1,
+      deps_ver: -1,
+      effect_dirty: false,
+    })
+    return (init_ref_id, true)
+  }
+  (st.instances[iid].hooks[idx].val_id, false)
+}
+
+/// `useMemo` / `useCallback` slot lookup.
+/// Host compares previous `deps_ver` (deps handle id) with new deps; returns `(hook_idx, prev_val_id, prev_deps_id, is_first)`.
+pub fn hook_memo_peek(st: mut HooksStore) -> (Int, Int, Int, Bool) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return (-1, -1, -1, true) }
+  let idx = st.cursor
+  st.cursor += 1
+  if idx >= st.instances[iid].hooks.len {
+    st.instances[iid].hooks.push(HookSlot {
+      kind: HOOK_MEMO,
+      val_id: -1,
+      cleanup_id: -1,
+      deps_ver: -1,
+      effect_dirty: false,
+    })
+    return (idx, -1, -1, true)
+  }
+  let h = st.instances[iid].hooks[idx]
+  (idx, h.val_id, h.deps_ver, false)
+}
+
+pub fn hook_memo_store(st: mut HooksStore, hook_idx: Int, val_id: Int, deps_id: Int) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return }
+  if hook_idx < 0 or hook_idx >= st.instances[iid].hooks.len { return }
+  st.instances[iid].hooks[hook_idx].val_id = val_id
+  st.instances[iid].hooks[hook_idx].deps_ver = deps_id
+}
+
+/// `useEffect` / `useLayoutEffect` slot registration.
+/// Returns `(hook_idx, prev_deps_id, is_first)`.
+pub fn hook_effect_peek(st: mut HooksStore, is_layout: Bool) -> (Int, Int, Bool) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return (-1, -1, true) }
+  let idx = st.cursor
+  st.cursor += 1
+  let k = if is_layout { HOOK_LAYOUT_EFFECT } else { HOOK_EFFECT }
+  if idx >= st.instances[iid].hooks.len {
+    st.instances[iid].hooks.push(HookSlot {
+      kind: k,
+      val_id: -1,
+      cleanup_id: -1,
+      deps_ver: -1,
+      effect_dirty: true,
+    })
+    return (idx, -1, true)
+  }
+  (idx, st.instances[iid].hooks[idx].deps_ver, false)
+}
+
+pub fn hook_effect_schedule(st: mut HooksStore, hook_idx: Int, is_layout: Bool, effect_id: Int, deps_id: Int) {
+  let iid = st.active_inst
+  if iid < 0 or iid >= st.instances.len { return }
+  if hook_idx < 0 or hook_idx >= st.instances[iid].hooks.len { return }
+  let prev_cleanup = st.instances[iid].hooks[hook_idx].cleanup_id
+  st.instances[iid].hooks[hook_idx].val_id = effect_id
+  st.instances[iid].hooks[hook_idx].deps_ver = deps_id
+  st.instances[iid].hooks[hook_idx].effect_dirty = true
+  st.pending_effects.push(PendingEffect {
+    inst_id: iid,
+    hook_idx: hook_idx,
+    is_layout: is_layout,
+    cleanup_id: prev_cleanup,
+    effect_id: effect_id,
+  })
+}
+
+pub fn hook_effect_set_cleanup(st: mut HooksStore, inst_id: Int, hook_idx: Int, cleanup_id: Int) {
+  if inst_id < 0 or inst_id >= st.instances.len { return }
+  if not st.instances[inst_id].alive { return }
+  if hook_idx < 0 or hook_idx >= st.instances[inst_id].hooks.len { return }
+  st.instances[inst_id].hooks[hook_idx].cleanup_id = cleanup_id
+  st.instances[inst_id].hooks[hook_idx].effect_dirty = false
+}
+
+pub fn ctx_push(st: mut HooksStore, ctx_id: Int, val_id: Int) {
+  st.ctx_stack.push(ContextEntry { ctx_id: ctx_id, val_id: val_id })
+}
+
+pub fn ctx_pop(st: mut HooksStore) {
+  let _ = st.ctx_stack.pop()
+}
+
+pub fn ctx_read(st: rd HooksStore, ctx_id: Int, default_val_id: Int) -> Int {
+  let mut i = st.ctx_stack.len - 1
+  while i >= 0 {
+    if st.ctx_stack[i].ctx_id == ctx_id {
+      return st.ctx_stack[i].val_id
+    }
+    i -= 1
+  }
+  default_val_id
+}
+
+test "hooks_store manages useState, dirty batching, useContext, and effect unmount cleanups" {
+  let st: mut HooksStore = hooks_store_new()
+  let iid = inst_alloc(st, 7)
+  begin_render_inst(st, iid)
+  let (i1, h1, v1, first1) = hook_state_step(st, 100)
+  assert i1 == iid and h1 == 0 and v1 == 100 and first1
+  let (eidx, _, efirst) = hook_effect_peek(st, false)
+  assert eidx == 1 and efirst
+  hook_effect_schedule(st, eidx, false, 500, 10)
+  end_render_inst(st)
+
+  hook_effect_set_cleanup(st, iid, eidx, 501)
+  assert hook_state_set(st, iid, h1, 101, true)
+  assert st.dirty_queue.len == 1
+
+  begin_render_inst(st, iid)
+  let (_, _, v2, first2) = hook_state_step(st, 100)
+  assert v2 == 101 and not first2
+  end_render_inst(st)
+
+  ctx_push(st, 3, 999)
+  assert ctx_read(st, 3, 0) == 999
+  ctx_pop(st)
+  assert ctx_read(st, 3, 0) == 0
+
+  inst_unmount(st, iid)
+  assert st.pending_cleanups.len == 1 and st.pending_cleanups[0] == 501
+}

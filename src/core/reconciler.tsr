@@ -1,0 +1,730 @@
+mod react.core.reconciler
+
+// Pure-safe Virtual DOM Reconciler with O(n log n) Keyed LIS Diffing & Flat DomOp Patch Emitter.
+// Manages mounted tree nodes, prop diffing, keyed/unkeyed child reconciliation, Fragment flattening,
+// and Component instance mounting/updating via an effect-free work trampoline (zero unsafe, zero extern).
+
+use react.core.vnode.{
+  VNode, Prop, DomOp,
+  PROP_ATTR, PROP_BOOL, PROP_STYLE, PROP_EVENT, PROP_HTML, PROP_VALUE,
+  vnode_key, vnode_same_type, prop_attr, vnode_el, vnode_text, vnode_frag, vnode_empty,
+}
+use react.core.lis.{compute_lis_indices}
+use react.core.hooks.{HooksStore, hooks_store_new, inst_alloc, inst_unmount}
+
+pub let M_EMPTY: Int = 0
+pub let M_TEXT: Int = 1
+pub let M_ELEMENT: Int = 2
+pub let M_FRAGMENT: Int = 3
+pub let M_COMP: Int = 4
+
+/// Internal mounted-tree record tracking the live DOM node IDs and last rendered VNode state.
+pub type MountedNode = {
+  pub alive: Bool,
+  pub kind: Int,             // M_EMPTY, M_TEXT, M_ELEMENT, M_FRAGMENT, M_COMP
+  pub dom_id: Int,           // DOM node id for M_TEXT / M_ELEMENT (-1 for M_EMPTY / M_FRAGMENT / M_COMP)
+  pub tag: Str,              // element tag
+  pub key: Str,              // reconciliation key
+  pub text: Str,             // last text content
+  pub props: Vec[Prop],      // last applied props
+  pub children: Vec[Int],    // child MountedNode ids (for M_ELEMENT / M_FRAGMENT; single rendered child for M_COMP)
+  pub fn_id: Int,            // JS component function id (for M_COMP)
+  pub inst_id: Int,          // HooksStore instance id (for M_COMP)
+  pub props_id: Int,         // last JS props handle id (for M_COMP)
+}
+
+/// Pending component render task emitted when the pure-safe reconciler encounters a `VNode.Comp`.
+pub type CompWork = {
+  pub mounted_id: Int,
+  pub inst_id: Int,
+  pub fn_id: Int,
+  pub props_id: Int,
+  pub parent_dom_id: Int,
+  pub anchor_dom_id: Int,
+}
+
+pub type Reconciler = {
+  pub nodes: Vec[MountedNode],
+  pub free_nodes: Vec[Int],
+  pub next_dom_id: Int,
+  pub hooks: HooksStore,
+  pub ops: Vec[DomOp],
+  pub comp_work: Vec[CompWork],
+  pub root_mounted: Map[Int, Int],   // root_dom_id -> root MountedNode id
+}
+
+pub fn empty_mounted_node() -> MountedNode = MountedNode {
+  alive: false,
+  kind: M_EMPTY,
+  dom_id: -1,
+  tag: "",
+  key: "",
+  text: "",
+  props: [],
+  children: [],
+  fn_id: -1,
+  inst_id: -1,
+  props_id: -1,
+}
+
+pub fn reconciler_new() -> iso Reconciler = Reconciler {
+  nodes: [],
+  free_nodes: [],
+  next_dom_id: 1,
+  hooks: hooks_store_new(),
+  ops: [],
+  comp_work: [],
+  root_mounted: Map.new(),
+}
+
+fn alloc_mounted(rec: mut Reconciler) -> Int {
+  let id = match rec.free_nodes.pop() {
+    Some(s) => s
+    None => {
+      let s = rec.nodes.len
+      rec.nodes.push(empty_mounted_node())
+      s
+    }
+  }
+  if id >= 0 and id < rec.nodes.len {
+    rec.nodes[id].alive = true
+    rec.nodes[id].kind = M_EMPTY
+    rec.nodes[id].dom_id = -1
+    rec.nodes[id].tag = ""
+    rec.nodes[id].key = ""
+    rec.nodes[id].text = ""
+    rec.nodes[id].props.clear()
+    rec.nodes[id].children.clear()
+    rec.nodes[id].fn_id = -1
+    rec.nodes[id].inst_id = -1
+    rec.nodes[id].props_id = -1
+  }
+  id
+}
+
+fn alloc_dom_id(rec: mut Reconciler) -> Int {
+  let id = rec.next_dom_id
+  rec.next_dom_id += 1
+  id
+}
+
+/// Returns the first live DOM node ID contained within mounted subtree `mid` (or `-1` if empty).
+pub fn first_dom_id(rec: rd Reconciler, mid: Int) -> Int {
+  if mid < 0 or mid >= rec.nodes.len { return -1 }
+  let n = rec.nodes[mid]
+  if not n.alive { return -1 }
+  if n.dom_id >= 0 { return n.dom_id }
+  let mut i = 0
+  while i < n.children.len {
+    let d = first_dom_id(rec, n.children[i])
+    if d >= 0 { return d }
+    i += 1
+  }
+  -1
+}
+
+/// Collects all top-level DOM node IDs owned by mounted subtree `mid` (flattening Fragments and Components).
+fn collect_dom_ids(rec: rd Reconciler, mid: Int, out: mut Vec[Int]) {
+  if mid < 0 or mid >= rec.nodes.len { return }
+  let n = rec.nodes[mid]
+  if not n.alive { return }
+  if n.dom_id >= 0 {
+    out.push(n.dom_id)
+    return
+  }
+  let mut i = 0
+  while i < n.children.len {
+    collect_dom_ids(rec, n.children[i], out)
+    i += 1
+  }
+}
+
+fn emit_insert(rec: mut Reconciler, parent_dom_id: Int, dom_id: Int, anchor_dom_id: Int) {
+  if anchor_dom_id < 0 {
+    rec.ops.push(DomOp.AppendChild(parent_dom_id, dom_id))
+  } else {
+    rec.ops.push(DomOp.InsertBefore(parent_dom_id, dom_id, anchor_dom_id))
+  }
+}
+
+fn move_subtree(rec: mut Reconciler, mid: Int, parent_dom_id: Int, anchor_dom_id: Int) {
+  let doms: mut Vec[Int] = []
+  collect_dom_ids(rec, mid, doms)
+  let mut i = 0
+  while i < doms.len {
+    emit_insert(rec, parent_dom_id, doms[i], anchor_dom_id)
+    i += 1
+  }
+}
+
+fn apply_initial_props(rec: mut Reconciler, dom_id: Int, props: rd Vec[Prop]) {
+  let mut i = 0
+  while i < props.len {
+    let p = props[i]
+    if p.kind == PROP_ATTR or p.kind == PROP_STYLE {
+      rec.ops.push(DomOp.SetAttr(dom_id, p.name, p.val))
+    } else if p.kind == PROP_BOOL {
+      rec.ops.push(DomOp.SetBoolAttr(dom_id, p.name, p.bool_val))
+    } else if p.kind == PROP_VALUE {
+      rec.ops.push(DomOp.SetPropVal(dom_id, p.name, p.val))
+    } else if p.kind == PROP_HTML {
+      rec.ops.push(DomOp.SetInnerHtml(dom_id, p.val))
+    } else if p.kind == PROP_EVENT {
+      rec.ops.push(DomOp.SetEvent(dom_id, p.name, p.handler_id))
+    }
+    i += 1
+  }
+}
+
+fn find_prop(props: rd Vec[Prop], kind: Int, name: Str) -> Int {
+  let mut i = 0
+  while i < props.len {
+    if props[i].kind == kind and props[i].name == name {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn diff_props(rec: mut Reconciler, dom_id: Int, old_props: rd Vec[Prop], new_props: rd Vec[Prop]) {
+  // 1. Remove props present in old_props but absent from new_props
+  let mut oi = 0
+  while oi < old_props.len {
+    let op = old_props[oi]
+    if find_prop(new_props, op.kind, op.name) < 0 {
+      if op.kind == PROP_EVENT {
+        rec.ops.push(DomOp.RemoveEvent(dom_id, op.name))
+      } else if op.kind == PROP_BOOL {
+        rec.ops.push(DomOp.SetBoolAttr(dom_id, op.name, false))
+      } else if op.kind == PROP_HTML {
+        rec.ops.push(DomOp.SetInnerHtml(dom_id, ""))
+      } else {
+        rec.ops.push(DomOp.RemoveAttr(dom_id, op.name))
+      }
+    }
+    oi += 1
+  }
+
+  // 2. Add or update props in new_props
+  let mut ni = 0
+  while ni < new_props.len {
+    let np = new_props[ni]
+    let old_idx = find_prop(old_props, np.kind, np.name)
+    if old_idx < 0 {
+      if np.kind == PROP_ATTR or np.kind == PROP_STYLE {
+        rec.ops.push(DomOp.SetAttr(dom_id, np.name, np.val))
+      } else if np.kind == PROP_BOOL {
+        rec.ops.push(DomOp.SetBoolAttr(dom_id, np.name, np.bool_val))
+      } else if np.kind == PROP_VALUE {
+        rec.ops.push(DomOp.SetPropVal(dom_id, np.name, np.val))
+      } else if np.kind == PROP_HTML {
+        rec.ops.push(DomOp.SetInnerHtml(dom_id, np.val))
+      } else if np.kind == PROP_EVENT {
+        rec.ops.push(DomOp.SetEvent(dom_id, np.name, np.handler_id))
+      }
+    } else {
+      let op = old_props[old_idx]
+      if np.kind == PROP_ATTR or np.kind == PROP_STYLE {
+        if op.val != np.val {
+          rec.ops.push(DomOp.SetAttr(dom_id, np.name, np.val))
+        }
+      } else if np.kind == PROP_BOOL {
+        if op.bool_val != np.bool_val {
+          rec.ops.push(DomOp.SetBoolAttr(dom_id, np.name, np.bool_val))
+        }
+      } else if np.kind == PROP_VALUE {
+        if op.val != np.val {
+          rec.ops.push(DomOp.SetPropVal(dom_id, np.name, np.val))
+        }
+      } else if np.kind == PROP_HTML {
+        if op.val != np.val {
+          rec.ops.push(DomOp.SetInnerHtml(dom_id, np.val))
+        }
+      } else if np.kind == PROP_EVENT {
+        if op.handler_id != np.handler_id {
+          rec.ops.push(DomOp.SetEvent(dom_id, np.name, np.handler_id))
+        }
+      }
+    }
+    ni += 1
+  }
+}
+
+/// Recursively unmounts `mid`, emitting `RemoveNode` for top-level DOM nodes and cleaning up component hooks.
+pub fn unmount_node(rec: mut Reconciler, mid: Int, remove_dom: Bool) {
+  if mid < 0 or mid >= rec.nodes.len { return }
+  if not rec.nodes[mid].alive { return }
+  let kind = rec.nodes[mid].kind
+  let dom_id = rec.nodes[mid].dom_id
+  let inst_id = rec.nodes[mid].inst_id
+
+  // Copy children list before recursive mutation
+  let child_ids: mut Vec[Int] = []
+  let mut ci = 0
+  while ci < rec.nodes[mid].children.len {
+    child_ids.push(rec.nodes[mid].children[ci])
+    ci += 1
+  }
+  // If removing a parent DOM element, its DOM children are removed automatically with it;
+  // only Fragments/Components need their children's DOM nodes removed individually.
+  let remove_child_dom = remove_dom and dom_id < 0
+  let mut i = 0
+  while i < child_ids.len {
+    unmount_node(rec, child_ids[i], remove_child_dom)
+    i += 1
+  }
+
+  if kind == M_COMP and inst_id >= 0 {
+    inst_unmount(rec.hooks, inst_id)
+  }
+  if remove_dom and dom_id >= 0 {
+    rec.ops.push(DomOp.RemoveNode(dom_id))
+  }
+
+  rec.nodes[mid].alive = false
+  rec.nodes[mid].dom_id = -1
+  rec.nodes[mid].children.clear()
+  rec.nodes[mid].props.clear()
+  rec.nodes[mid].inst_id = -1
+  rec.free_nodes.push(mid)
+}
+
+/// Mounts a fresh `VNode` under `parent_dom_id` before `anchor_dom_id` (`-1` = append).
+pub fn mount_vnode(rec: mut Reconciler, v: rd VNode, parent_dom_id: Int, anchor_dom_id: Int) -> Int {
+  let mid = alloc_mounted(rec)
+  match v {
+    VNode.Empty => {
+      rec.nodes[mid].kind = M_EMPTY
+    },
+    VNode.Text(s) => {
+      let did = alloc_dom_id(rec)
+      rec.nodes[mid].kind = M_TEXT
+      rec.nodes[mid].dom_id = did
+      rec.nodes[mid].text = s
+      rec.ops.push(DomOp.CreateText(did, s))
+      emit_insert(rec, parent_dom_id, did, anchor_dom_id)
+    },
+    VNode.Element(tag, key, props, children) => {
+      let did = alloc_dom_id(rec)
+      rec.nodes[mid].kind = M_ELEMENT
+      rec.nodes[mid].dom_id = did
+      rec.nodes[mid].tag = tag
+      rec.nodes[mid].key = key
+      let mut pi = 0
+      while pi < props.len {
+        rec.nodes[mid].props.push(props[pi])
+        pi += 1
+      }
+      rec.ops.push(DomOp.CreateEl(did, tag))
+      apply_initial_props(rec, did, props)
+      let mut ci = 0
+      while ci < children.len {
+        let cmid = mount_vnode(rec, children[ci], did, -1)
+        rec.nodes[mid].children.push(cmid)
+        ci += 1
+      }
+      emit_insert(rec, parent_dom_id, did, anchor_dom_id)
+    },
+    VNode.Fragment(key, children) => {
+      rec.nodes[mid].kind = M_FRAGMENT
+      rec.nodes[mid].key = key
+      let mut ci = 0
+      while ci < children.len {
+        let cmid = mount_vnode(rec, children[ci], parent_dom_id, anchor_dom_id)
+        rec.nodes[mid].children.push(cmid)
+        ci += 1
+      }
+    },
+    VNode.Comp(fn_id, key, props_id) => {
+      let inst_id = inst_alloc(rec.hooks, fn_id)
+      rec.nodes[mid].kind = M_COMP
+      rec.nodes[mid].key = key
+      rec.nodes[mid].fn_id = fn_id
+      rec.nodes[mid].inst_id = inst_id
+      rec.nodes[mid].props_id = props_id
+      rec.comp_work.push(CompWork {
+        mounted_id: mid,
+        inst_id: inst_id,
+        fn_id: fn_id,
+        props_id: props_id,
+        parent_dom_id: parent_dom_id,
+        anchor_dom_id: anchor_dom_id,
+      })
+    },
+  }
+  mid
+}
+
+fn mounted_matches_vnode(rec: rd Reconciler, mid: Int, v: rd VNode) -> Bool {
+  if mid < 0 or mid >= rec.nodes.len { return false }
+  let m = rec.nodes[mid]
+  if not m.alive { return false }
+  match v {
+    VNode.Empty => m.kind == M_EMPTY,
+    VNode.Text(_) => m.kind == M_TEXT,
+    VNode.Element(tag, key, _, _) => m.kind == M_ELEMENT and m.tag == tag and m.key == key,
+    VNode.Fragment(key, _) => m.kind == M_FRAGMENT and m.key == key,
+    VNode.Comp(fn_id, key, _) => m.kind == M_COMP and m.fn_id == fn_id and m.key == key,
+  }
+}
+
+/// Patches existing mounted node `mid` against new `VNode` `v` under `parent_dom_id`.
+/// Returns the resulting mounted node ID (equal to `mid` if updated in-place, or a fresh ID if replaced).
+pub fn patch_vnode(rec: mut Reconciler, mid: Int, v: rd VNode, parent_dom_id: Int, anchor_dom_id: Int) -> Int {
+  if not mounted_matches_vnode(rec, mid, v) {
+    let rep_anchor = {
+      let fd = first_dom_id(rec, mid)
+      if fd >= 0 { fd } else { anchor_dom_id }
+    }
+    let new_mid = mount_vnode(rec, v, parent_dom_id, rep_anchor)
+    unmount_node(rec, mid, true)
+    return new_mid
+  }
+
+  match v {
+    VNode.Empty => mid,
+    VNode.Text(s) => {
+      if rec.nodes[mid].text != s {
+        rec.nodes[mid].text = s
+        rec.ops.push(DomOp.SetText(rec.nodes[mid].dom_id, s))
+      }
+      mid
+    },
+    VNode.Element(_, _, new_props, new_children) => {
+      let did = rec.nodes[mid].dom_id
+      let old_props: mut Vec[Prop] = []
+      let mut oi = 0
+      while oi < rec.nodes[mid].props.len {
+        old_props.push(rec.nodes[mid].props[oi])
+        oi += 1
+      }
+      diff_props(rec, did, old_props, new_props)
+      rec.nodes[mid].props.clear()
+      let mut pi = 0
+      while pi < new_props.len {
+        rec.nodes[mid].props.push(new_props[pi])
+        pi += 1
+      }
+      patch_children(rec, mid, did, new_children, -1)
+      mid
+    },
+    VNode.Fragment(_, new_children) => {
+      patch_children(rec, mid, parent_dom_id, new_children, anchor_dom_id)
+      mid
+    },
+    VNode.Comp(fn_id, _, props_id) => {
+      rec.nodes[mid].props_id = props_id
+      let inst_id = rec.nodes[mid].inst_id
+      rec.comp_work.push(CompWork {
+        mounted_id: mid,
+        inst_id: inst_id,
+        fn_id: fn_id,
+        props_id: props_id,
+        parent_dom_id: parent_dom_id,
+        anchor_dom_id: anchor_dom_id,
+      })
+      mid
+    },
+  }
+}
+
+/// Applies the newly rendered child `VNode` for component `mounted_id` (called by host after running JS component).
+pub fn apply_comp_render(
+  rec: mut Reconciler,
+  mounted_id: Int,
+  rendered: rd VNode,
+  parent_dom_id: Int,
+  anchor_dom_id: Int,
+) {
+  if mounted_id < 0 or mounted_id >= rec.nodes.len { return }
+  if not rec.nodes[mounted_id].alive { return }
+  if rec.nodes[mounted_id].children.len == 0 {
+    let cmid = mount_vnode(rec, rendered, parent_dom_id, anchor_dom_id)
+    rec.nodes[mounted_id].children.push(cmid)
+  } else {
+    let old_child = rec.nodes[mounted_id].children[0]
+    let new_child = patch_vnode(rec, old_child, rendered, parent_dom_id, anchor_dom_id)
+    rec.nodes[mounted_id].children[0] = new_child
+  }
+}
+
+/// Reconciles `old_children` of `parent_mid` against `new_children`:
+/// - Common prefix & suffix fast-path (O(1) on append/prepend/head/tail edits)
+/// - Keyed middle section uses O(n log n) LIS (`compute_lis_indices`) for minimal DOM moves!
+fn patch_children(
+  rec: mut Reconciler,
+  parent_mid: Int,
+  parent_dom_id: Int,
+  new_children: rd Vec[VNode],
+  tail_anchor: Int,
+) {
+  let old_ids: mut Vec[Int] = []
+  let mut ci = 0
+  while ci < rec.nodes[parent_mid].children.len {
+    old_ids.push(rec.nodes[parent_mid].children[ci])
+    ci += 1
+  }
+  let old_len = old_ids.len
+  let new_len = new_children.len
+
+  // Fast path: empty new children -> clear all old
+  if new_len == 0 {
+    let mut k = 0
+    while k < old_len {
+      unmount_node(rec, old_ids[k], true)
+      k += 1
+    }
+    rec.nodes[parent_mid].children.clear()
+    return
+  }
+
+  // Fast path: empty old children -> mount all new
+  if old_len == 0 {
+    let mut k = 0
+    while k < new_len {
+      let m = mount_vnode(rec, new_children[k], parent_dom_id, tail_anchor)
+      rec.nodes[parent_mid].children.push(m)
+      k += 1
+    }
+    return
+  }
+
+  // Check if any child uses a non-empty key
+  let mut has_keys = false
+  let mut ki = 0
+  while ki < new_len {
+    if vnode_key(new_children[ki]).len > 0 {
+      has_keys = true
+      break
+    }
+    ki += 1
+  }
+  if not has_keys {
+    let mut oki = 0
+    while oki < old_len {
+      let omid = old_ids[oki]
+      if omid >= 0 and omid < rec.nodes.len and rec.nodes[omid].key.len > 0 {
+        has_keys = true
+        break
+      }
+      oki += 1
+    }
+  }
+
+  // Unkeyed fast path: positional 1-to-1 patch + mount/unmount tail
+  if not has_keys {
+    let common = if old_len < new_len { old_len } else { new_len }
+    let next_ids: mut Vec[Int] = []
+    let mut i = 0
+    while i < common {
+      let patched = patch_vnode(rec, old_ids[i], new_children[i], parent_dom_id, tail_anchor)
+      next_ids.push(patched)
+      i += 1
+    }
+    while i < new_len {
+      let mounted = mount_vnode(rec, new_children[i], parent_dom_id, tail_anchor)
+      next_ids.push(mounted)
+      i += 1
+    }
+    let mut u = common
+    while u < old_len {
+      unmount_node(rec, old_ids[u], true)
+      u += 1
+    }
+    rec.nodes[parent_mid].children.clear()
+    let mut si = 0
+    while si < next_ids.len {
+      rec.nodes[parent_mid].children.push(next_ids[si])
+      si += 1
+    }
+    return
+  }
+
+  // Keyed reconciliation: 1. Trim matching prefix & suffix
+  let mut start = 0
+  let mut old_end = old_len - 1
+  let mut new_end = new_len - 1
+  let result: mut Vec[Int] = Vec.filled(new_len, -1)
+
+  while start <= old_end and start <= new_end {
+    if mounted_matches_vnode(rec, old_ids[start], new_children[start]) {
+      result[start] = patch_vnode(rec, old_ids[start], new_children[start], parent_dom_id, tail_anchor)
+      start += 1
+    } else {
+      break
+    }
+  }
+
+  while old_end >= start and new_end >= start {
+    if mounted_matches_vnode(rec, old_ids[old_end], new_children[new_end]) {
+      let anchor = if new_end + 1 < new_len {
+        let fd = first_dom_id(rec, result[new_end + 1])
+        if fd >= 0 { fd } else { tail_anchor }
+      } else {
+        tail_anchor
+      }
+      result[new_end] = patch_vnode(rec, old_ids[old_end], new_children[new_end], parent_dom_id, anchor)
+      old_end -= 1
+      new_end -= 1
+    } else {
+      break
+    }
+  }
+
+  // 2. Pure mount or pure unmount of middle slice
+  if start > old_end {
+    let anchor = if new_end + 1 < new_len {
+      let fd = first_dom_id(rec, result[new_end + 1])
+      if fd >= 0 { fd } else { tail_anchor }
+    } else {
+      tail_anchor
+    }
+    let mut j = start
+    while j <= new_end {
+      result[j] = mount_vnode(rec, new_children[j], parent_dom_id, anchor)
+      j += 1
+    }
+  } else if start > new_end {
+    let mut j = start
+    while j <= old_end {
+      unmount_node(rec, old_ids[j], true)
+      j += 1
+    }
+  } else {
+    // 3. Keyed middle slice: map `new_key -> new_idx`, patch matched old nodes, unmount unmatched,
+    //    then compute LIS (`compute_lis_indices`) and move ONLY nodes outside the LIS!
+    let mid_new_len = new_end - start + 1
+    let key_to_new: mut Map[Str, Int] = Map.new()
+    let mut j = start
+    while j <= new_end {
+      let k = vnode_key(new_children[j])
+      if k.len > 0 {
+        key_to_new.insert(k, j)
+      }
+      j += 1
+    }
+
+    // `new_to_old[rel_i]` holds old index (or -1 if brand new)
+    let new_to_old: mut Vec[Int] = Vec.filled(mid_new_len, -1)
+    let mut moved = false
+    let mut max_new_so_far = -1
+
+    let mut oi = start
+    while oi <= old_end {
+      let omid = old_ids[oi]
+      let ok = if omid >= 0 and omid < rec.nodes.len { rec.nodes[omid].key } else { "" }
+      let matched_new = if ok.len > 0 {
+        match key_to_new.get(ok) {
+          Some(ni) => ni
+          None => -1
+        }
+      } else {
+        -1
+      }
+      if matched_new < 0 {
+        unmount_node(rec, omid, true)
+      } else {
+        let rel = matched_new - start
+        if rel >= 0 and rel < mid_new_len {
+          new_to_old[rel] = oi
+          if matched_new < max_new_so_far {
+            moved = true
+          } else {
+            max_new_so_far = matched_new
+          }
+          result[matched_new] = patch_vnode(rec, omid, new_children[matched_new], parent_dom_id, tail_anchor)
+        }
+      }
+      oi += 1
+    }
+
+    let lis = if moved { compute_lis_indices(new_to_old) } else { [] }
+    let mut lis_ptr = lis.len - 1
+    let mut ri = mid_new_len - 1
+    while ri >= 0 {
+      let abs_i = start + ri
+      let anchor = if abs_i + 1 < new_len {
+        let fd = first_dom_id(rec, result[abs_i + 1])
+        if fd >= 0 { fd } else { tail_anchor }
+      } else {
+        tail_anchor
+      }
+      if new_to_old[ri] < 0 {
+        result[abs_i] = mount_vnode(rec, new_children[abs_i], parent_dom_id, anchor)
+      } else if moved {
+        if lis_ptr >= 0 and lis[lis_ptr] == ri {
+          lis_ptr -= 1
+        } else {
+          move_subtree(rec, result[abs_i], parent_dom_id, anchor)
+        }
+      }
+      ri -= 1
+    }
+  }
+
+  rec.nodes[parent_mid].children.clear()
+  let mut fi = 0
+  while fi < result.len {
+    rec.nodes[parent_mid].children.push(result[fi])
+    fi += 1
+  }
+}
+
+/// Mounts or updates a root `VNode` under `root_dom_id`.
+pub fn render_root(rec: mut Reconciler, root_dom_id: Int, v: rd VNode) {
+  rec.ops.clear()
+  rec.comp_work.clear()
+  match rec.root_mounted.get(root_dom_id) {
+    Some(old_mid) => {
+      let new_mid = patch_vnode(rec, old_mid, v, root_dom_id, -1)
+      rec.root_mounted.insert(root_dom_id, new_mid)
+    }
+    None => {
+      let mid = mount_vnode(rec, v, root_dom_id, -1)
+      rec.root_mounted.insert(root_dom_id, mid)
+    }
+  }
+}
+
+test "reconciler mounts, updates props/text, and uses LIS for minimal keyed DOM moves" {
+  let rec: mut Reconciler = reconciler_new()
+  let v1 = vnode_el("ul", "", [], [
+    vnode_el("li", "a", [prop_attr("class", "row")], [vnode_text("A")]),
+    vnode_el("li", "b", [prop_attr("class", "row")], [vnode_text("B")]),
+    vnode_el("li", "c", [prop_attr("class", "row")], [vnode_text("C")]),
+    vnode_el("li", "d", [prop_attr("class", "row")], [vnode_text("D")]),
+  ])
+  render_root(rec, 0, v1)
+  assert rec.ops.len > 10
+
+  // Swap "b" and "d" -> only 2 moves needed via LIS, zero nodes created or destroyed!
+  let v2 = vnode_el("ul", "", [], [
+    vnode_el("li", "a", [prop_attr("class", "row")], [vnode_text("A")]),
+    vnode_el("li", "d", [prop_attr("class", "row selected")], [vnode_text("D!")]),
+    vnode_el("li", "c", [prop_attr("class", "row")], [vnode_text("C")]),
+    vnode_el("li", "b", [prop_attr("class", "row")], [vnode_text("B")]),
+  ])
+  render_root(rec, 0, v2)
+  let mut creates = 0
+  let mut removes = 0
+  let mut moves = 0
+  let mut text_sets = 0
+  let mut attr_sets = 0
+  let mut i = 0
+  while i < rec.ops.len {
+    match rec.ops[i] {
+      DomOp.CreateEl(_, _) => { creates += 1 }
+      DomOp.RemoveNode(_) => { removes += 1 }
+      DomOp.InsertBefore(_, _, _) => { moves += 1 }
+      DomOp.AppendChild(_, _) => { moves += 1 }
+      DomOp.SetText(_, _) => { text_sets += 1 }
+      DomOp.SetAttr(_, _, _) => { attr_sets += 1 }
+      _ => {}
+    }
+    i += 1
+  }
+  assert creates == 0 and removes == 0
+  assert text_sets == 1 and attr_sets == 1
+  assert moves <= 2
+}

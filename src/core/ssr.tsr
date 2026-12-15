@@ -1,0 +1,186 @@
+mod react.core.ssr
+
+// Pure-safe React-compatible Server-Side Renderer (`renderToString` / `renderToStaticMarkup`).
+// Uses `StrBuf` range pushes so unescaped text runs copy in bulk without per-character string allocs.
+// 100% pure safe: zero unsafe, zero extern, zero effects — compiles identically to JS and LLVM.
+
+use react.core.vnode.{
+  VNode, Prop, PROP_ATTR, PROP_BOOL, PROP_STYLE, PROP_EVENT, PROP_HTML, PROP_VALUE,
+  prop_attr, prop_bool, prop_html, vnode_el, vnode_text, vnode_frag, vnode_empty,
+}
+
+/// HTML5 void elements that must not emit a closing tag.
+pub fn is_void_tag(tag: Str) -> Bool =
+  tag == "area" or tag == "base" or tag == "br" or tag == "col" or tag == "embed" or
+    tag == "hr" or tag == "img" or tag == "input" or tag == "link" or tag == "meta" or
+    tag == "param" or tag == "source" or tag == "track" or tag == "wbr"
+
+/// Escapes HTML text/attribute bytes (`&`, `<`, `>`, `"`, `'`) into `out`,
+/// fast-pathing clean strings (90%+ of real HTML text & attributes) in bulk.
+pub fn push_escaped_html(out: mut StrBuf, s: Str) {
+  if not s.contains("&") and not s.contains("<") and not s.contains(">") and
+     not s.contains("\"") and not s.contains("'") {
+    out.push_str(s)
+    return
+  }
+  let bs = s.bytes()
+  let n = bs.len
+  let mut run_start = 0
+  let mut i = 0
+  while i < n {
+    let b = bs[i]
+    if b == 38u8 or b == 60u8 or b == 62u8 or b == 34u8 or b == 39u8 {
+      if i > run_start {
+        out.push_str_range(s, run_start, i)
+      }
+      if b == 38u8 {
+        out.push_str("&amp;")
+      } else if b == 60u8 {
+        out.push_str("&lt;")
+      } else if b == 62u8 {
+        out.push_str("&gt;")
+      } else if b == 34u8 {
+        out.push_str("&quot;")
+      } else {
+        out.push_str("&#x27;")
+      }
+      run_start = i + 1
+    }
+    i += 1
+  }
+  if run_start == 0 {
+    out.push_str(s)
+  } else if run_start < n {
+    out.push_str_range(s, run_start, n)
+  }
+}
+
+/// Validates an HTML tag or attribute name against XSS injection (rejects whitespace, `>`, `<`, `/`, `"`, `'`, `=`).
+fn is_safe_html_name(name: Str) -> Bool {
+  if name.len == 0 { return false }
+  not name.contains(" ") and not name.contains("<") and not name.contains(">") and
+    not name.contains("\"") and not name.contains("'") and not name.contains("/") and
+    not name.contains("=") and not name.contains("\n") and not name.contains("\r") and
+    not name.contains("\t")
+}
+
+/// Normalizes React JSX attribute aliases (`className` -> `class`, `htmlFor` -> `for`).
+fn normalize_attr_name(name: Str) -> Str =
+  if name == "className" {
+    "class"
+  } else if name == "htmlFor" {
+    "for"
+  } else {
+    name
+  }
+
+/// Streams a single VNode (with optional external component expansion) into `out`.
+pub fn render_node_into(out: mut StrBuf, node: rd VNode, hydration_markers: Bool, prev_was_text: Bool) -> Bool {
+  match node {
+    VNode.Empty => prev_was_text,
+    VNode.Text(s) => {
+      if hydration_markers and prev_was_text {
+        out.push_str("<!-- -->")
+      }
+      push_escaped_html(out, s)
+      true
+    },
+    VNode.Fragment(_, children) => {
+      let mut pt = prev_was_text
+      let mut i = 0
+      while i < children.len {
+        pt = render_node_into(out, children[i], hydration_markers, pt)
+        i += 1
+      }
+      pt
+    },
+    VNode.Element(tag, _, props, children) => {
+      if is_safe_html_name(tag) {
+        out.push_str("<")
+        out.push_str(tag)
+        let mut raw_html = ""
+        let mut has_raw_html = false
+        let mut pi = 0
+        while pi < props.len {
+          let p = props[pi]
+          if p.kind == PROP_ATTR or p.kind == PROP_STYLE or p.kind == PROP_VALUE {
+            let aname = normalize_attr_name(p.name)
+            if is_safe_html_name(aname) {
+              out.push_str(" ")
+              out.push_str(aname)
+              out.push_str("=\"")
+              push_escaped_html(out, p.val)
+              out.push_str("\"")
+            }
+          } else if p.kind == PROP_BOOL {
+            if p.bool_val {
+              let aname = normalize_attr_name(p.name)
+              if is_safe_html_name(aname) {
+                out.push_str(" ")
+                out.push_str(aname)
+                out.push_str("=\"\"")
+              }
+            }
+          } else if p.kind == PROP_HTML {
+            raw_html = p.val
+            has_raw_html = true
+          }
+          pi += 1
+        }
+        if is_void_tag(tag) {
+          out.push_str("/>")
+        } else {
+          out.push_str(">")
+          if has_raw_html {
+            out.push_str(raw_html)
+          } else {
+            let mut pt = false
+            let mut ci = 0
+            while ci < children.len {
+              pt = render_node_into(out, children[ci], hydration_markers, pt)
+              ci += 1
+            }
+          }
+          out.push_str("</")
+          out.push_str(tag)
+          out.push_str(">")
+        }
+      }
+      false
+    },
+    VNode.Comp(_, _, _) => false,
+  }
+}
+
+/// Renders an expanded `VNode` tree to an HTML string with React hydration text separators (`<!-- -->`).
+pub fn render_to_string(root: rd VNode) -> Str {
+  let buf: mut StrBuf = StrBuf.new()
+  let _ = render_node_into(buf, root, true, false)
+  buf.take_str()
+}
+
+/// Renders an expanded `VNode` tree to static HTML without hydration markers.
+pub fn render_to_static_markup(root: rd VNode) -> Str {
+  let buf: mut StrBuf = StrBuf.new()
+  let _ = render_node_into(buf, root, false, false)
+  buf.take_str()
+}
+
+test "render_to_string escapes XSS, normalizes attributes, handles void tags and hydration comments" {
+  let tree = vnode_el(
+    "div",
+    "",
+    [prop_attr("className", "card \"main\""), prop_bool("hidden", true)],
+    [
+      vnode_text("Hello "),
+      vnode_text("<script>alert('x')</script>"),
+      vnode_el("br", "", [], []),
+      vnode_el("span", "", [prop_html("<b>raw</b>")], []),
+    ],
+  )
+  let html = render_to_string(tree)
+  assert html == "<div class=\"card &quot;main&quot;\" hidden=\"\">Hello <!-- -->&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;<br/><span><b>raw</b></span></div>"
+
+  let stat = render_to_static_markup(vnode_frag("", [vnode_text("a"), vnode_text("b")]))
+  assert stat == "ab"
+}

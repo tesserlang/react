@@ -1,0 +1,88 @@
+mod react.core.lis
+
+// Pure-safe O(n log n) Longest Increasing Subsequence (LIS) for keyed VDOM reconciliation.
+// Computes the maximal set of children that can remain stationary in the DOM without moving,
+// matching Vue 3 / Inferno / Solid's minimal DOM-move reconciliation algorithm.
+
+/// Given `seq` where `seq[i] == -1` represents a newly mounted node and `seq[i] >= 0` is the
+/// old index of a reused keyed node, returns the strictly increasing list of positions `i`
+/// forming a Longest Increasing Subsequence of non-negative entries.
+pub fn compute_lis_indices(seq: rd Vec[Int]) -> Vec[Int] {
+  let n = seq.len
+  if n == 0 { return [] }
+
+  // `tails[len]` stores the index `i` in `seq` of the smallest tail value for a subsequence of length `len + 1`.
+  let tails: mut Vec[Int] = []
+  // `prev[i]` stores the predecessor index in `seq` for backtracking.
+  let prev: mut Vec[Int] = Vec.filled(n, -1)
+
+  let mut i = 0
+  while i < n {
+    let v = seq[i]
+    if v >= 0 {
+      if tails.len == 0 {
+        tails.push(i)
+      } else {
+        let last_idx = tails[tails.len - 1]
+        if last_idx >= 0 and last_idx < n and seq[last_idx] < v {
+          prev[i] = last_idx
+          tails.push(i)
+        } else {
+          // Binary search for first `pos` with `seq[tails[pos]] >= v`
+          let mut lo = 0
+          let mut hi = tails.len - 1
+          while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let mi = tails[mid]
+            if mi >= 0 and mi < n and seq[mi] < v {
+              lo = mid + 1
+            } else {
+              hi = mid
+            }
+          }
+          let ti = tails[lo]
+          if ti >= 0 and ti < n and v < seq[ti] {
+            if lo > 0 {
+              prev[i] = tails[lo - 1]
+            }
+            tails[lo] = i
+          }
+        }
+      }
+    }
+    i += 1
+  }
+
+  let m = tails.len
+  if m == 0 { return [] }
+  let out: mut Vec[Int] = Vec.filled(m, 0)
+  let mut cur = tails[m - 1]
+  let mut k = m - 1
+  while k >= 0 {
+    out[k] = cur
+    if cur >= 0 and cur < n {
+      cur = prev[cur]
+    } else {
+      cur = -1
+    }
+    k -= 1
+  }
+  out
+}
+
+test "compute_lis_indices finds minimal-move stationary indices across swaps and inserts" {
+  // Old order [0, 1, 2, 3, 4], new order swaps 1 and 3 and inserts new (-1) at index 2
+  let seq: Vec[Int] = [0, 3, -1, 1, 2, 4]
+  let lis = compute_lis_indices(seq)
+  // Longest increasing subsequence of old indices is [0, 1, 2, 4] at positions [0, 3, 4, 5]
+  assert lis.len == 4
+  assert lis[0] == 0 and lis[1] == 3 and lis[2] == 4 and lis[3] == 5
+
+  // Reverse order -> LIS length 1
+  let rev: Vec[Int] = [4, 3, 2, 1, 0]
+  assert compute_lis_indices(rev).len == 1
+
+  // All new (-1) -> empty LIS
+  let all_new: Vec[Int] = [-1, -1, -1]
+  assert compute_lis_indices(all_new).len == 0
+}
