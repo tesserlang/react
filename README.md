@@ -22,16 +22,16 @@ A React-compatible UI library — **Virtual DOM, Hooks, O(n log n) Keyed LIS Rec
 
 - **`tesser verify --human .`:** VERIFIED — **160/160 Tier-1 witnesses**, 5 pure core modules (0 `unsafe`, 0 `extern`, `{}` effects), 1 quarantined `react.dom_abi` (10 `unsafe` blocks).
 - **Tests:** `tesser test --target=llvm src/core/*.tsr` (5/5 PASS), `node tests/test_react_compat.mjs` (**11/11 suites PASS** — covering DOM, Hooks, Context, 1,000-row LIS keyed swap with **0 creates, 0 removes, 2 DOM moves**, `hydrateRoot` in-place claiming with **0 creates, 0 inserts**, `ErrorBoundary` client + SSR recovery, `Suspense`, and `renderToReadableStream` out-of-order streaming chunks).
-- **Bundle & compile speed:** `--target=js --lib` builds `build/tesser_react.mjs` (**102 KB unminified, 0 `node:*` imports, 0 `__callMethod`, 0 `__getField`, 0 `try/catch` in user code**) in **18 ms**.
+- **Bundle & compile speed:** `--target=js --lib` builds `build/tesser_react.mjs` (**94.6 KB unminified, 0 `node:*` imports, 0 `__callMethod`, 0 `__getField`, 0 `try/catch` in user code**) in **21 ms**.
 - **Byte-for-byte SSR parity:** 1,000-row table produces **175,229 bytes**, matching **React 19.3.1** (`175,229 bytes`) identically.
 
 | Benchmark (1,000-row table, median ms, lower is better) | React 19.3.1 | Preact | `tesserlang/react` (`--target=js`) | `tesserlang/react` (`--target=llvm`) |
 |---|---:|---:|---:|---:|
-| **SSR `renderToString` (build + render)** | 6.64 ms | 0.93 ms | **2.01 ms** *(3.31× faster than React 19)* | — |
-| **SSR `renderToString` (pre-built VNode tree)** | 3.30 ms | 0.61 ms | **1.07 ms** *(3.07× faster than React 19)* | **1.45 ms** *(0.30 ms pure byte-scan)* |
-| **DOM Create + Unmount 1,000 rows** | — | — | **7.69 ms** | — |
-| **DOM Update every 10th row (100 rows)** | — | — | **3.11 ms** | — |
-| **DOM Swap row 1 ↔ 998 (LIS: 2 moves)** | — | — | **3.30 ms** | — |
+| **SSR `renderToString` (build + render)** | 7.71 ms | 1.10 ms | **1.81 ms** *(4.26× faster than React 19)* | — |
+| **SSR `renderToString` (pre-built VNode tree)** | 3.88 ms | 0.73 ms | **0.78 ms** *(4.99× faster than React 19; 94% of Preact)* | **1.45 ms** *(0.30 ms pure byte-scan)* |
+| **DOM Create + Unmount 1,000 rows** | — | — | **7.85 ms** | — |
+| **DOM Update every 10th row (100 rows)** | — | — | **3.38 ms** | — |
+| **DOM Swap row 1 ↔ 998 (LIS: 2 moves)** | — | — | **3.04 ms** | — |
 
 ## Building, Testing & Browser Demo
 
