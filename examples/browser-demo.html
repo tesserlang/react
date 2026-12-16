@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tesserlang/react — Zero-Bundler Browser Demo</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; color-scheme: light dark; }
+    body { max-width: 920px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.5; }
+    .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+    .dark .card { background: #181a20; color: #eef2ff; border-color: #3b4252; }
+    .light .card { background: #fafafa; color: #111827; border-color: #d1d5db; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    button { padding: 0.45rem 0.85rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; font-weight: 500; }
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.85rem; background: #2563eb22; color: #2563eb; }
+    .err-box { border: 1px solid #ef4444; background: #ef444418; padding: 0.75rem 1rem; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.5rem; }
+    td, th { border-bottom: 1px solid #8883; padding: 0.25rem 0.5rem; text-align: left; }
+    .table-wrap { max-height: 220px; overflow: auto; border: 1px solid #8883; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>tesserlang/react — Zero-Bundler Native ESM Browser Demo</h1>
+  <p>
+    Running directly on <code>../build/tesser_react.mjs</code> (102 KB pure-safe Tesser compiled with
+    <code>--target=js</code>, <strong>zero <code>node:*</code> imports, zero bundler</strong>).
+  </p>
+  <div id="hydration-banner" class="card">Hydrating...</div>
+  <!-- Pre-populated SSR markup hydrated in place via hydrateRoot() -->
+  <div id="app"></div>
+
+  <script type="module">
+    import {
+      createElement as h,
+      Fragment,
+      ErrorBoundary,
+      Suspense,
+      hydrateRoot,
+      renderToString,
+      useState,
+      useEffect,
+      useMemo,
+      createContext,
+      useContext,
+    } from "../js/index.mjs";
+
+    const ThemeCtx = createContext("light");
+
+    // --- 1. Interactive Counter + Context ---
+    function CounterCard() {
+      const [count, setCount] = useState(0);
+      const theme = useContext(ThemeCtx);
+      useEffect(() => {
+        document.title = `Count: ${count} — tesserlang/react`;
+      }, [count]);
+      return h(
+        "section",
+        { className: "card" },
+        h("h2", null, "1. Hydrated Counter & Context"),
+        h("p", null, "Theme: ", h("strong", null, theme), " | Count: ", h("strong", null, String(count))),
+        h(
+          "div",
+          { className: "row" },
+          h("button", { onClick: () => setCount((c) => c + 1) }, "+1"),
+          h("button", { onClick: () => setCount((c) => c - 1) }, "-1"),
+          h("button", { onClick: () => setCount(0) }, "Reset"),
+        ),
+      );
+    }
+
+    // --- 2. Keyed LIS 1,000-Row Table Swap ---
+    function LisTableCard() {
+      const [rows, setRows] = useState(() =>
+        Array.from({ length: 1000 }, (_, i) => ({ id: i, label: `Row #${i}` }))
+      );
+      const [lastMs, setLastMs] = useState("—");
+
+      const swapEnds = () => {
+        const t0 = performance.now();
+        setRows((prev) => {
+          const next = prev.slice();
+          const tmp = next[1];
+          next[1] = next[998];
+          next[998] = tmp;
+          return next;
+        });
+        queueMicrotask(() => setLastMs((performance.now() - t0).toFixed(2) + " ms"));
+      };
+
+      const reverseAll = () => {
+        const t0 = performance.now();
+        setRows((prev) => prev.slice().reverse());
+        queueMicrotask(() => setLastMs((performance.now() - t0).toFixed(2) + " ms"));
+      };
+
+      return h(
+        "section",
+        { className: "card" },
+        h("h2", null, "2. 1,000-Row Keyed LIS Reconciler"),
+        h(
+          "div",
+          { className: "row" },
+          h("button", { onClick: swapEnds }, "Swap Row 1 ↔ 998 (2 DOM moves)"),
+          h("button", { onClick: reverseAll }, "Reverse 1,000 Rows"),
+          h("span", { className: "badge" }, "Last patch: " + lastMs),
+        ),
+        h(
+          "div",
+          { className: "table-wrap" },
+          h(
+            "table",
+            null,
+            h("thead", null, h("tr", null, h("th", null, "ID"), h("th", null, "Label"))),
+            h(
+              "tbody",
+              null,
+              rows.map((r) =>
+                h("tr", { key: String(r.id) }, h("td", null, String(r.id)), h("td", null, r.label))
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // --- 3. ErrorBoundary Demo ---
+    function BuggyWidget({ broken }) {
+      if (broken) throw new Error("Simulated component render crash!");
+      return h("p", null, "Widget healthy — click below to throw inside render.");
+    }
+
+    function ErrorDemoCard() {
+      const [broken, setBroken] = useState(false);
+      return h(
+        "section",
+        { className: "card" },
+        h("h2", null, "3. ErrorBoundary"),
+        h(
+          ErrorBoundary,
+          {
+            fallback: (err, reset) =>
+              h(
+                "div",
+                { className: "err-box" },
+                h("p", null, "ErrorBoundary caught: ", h("code", null, err.message)),
+                h("button", { onClick: () => { setBroken(false); reset(); } }, "Recover"),
+              ),
+          },
+          h(BuggyWidget, { broken }),
+          !broken && h("button", { onClick: () => setBroken(true) }, "Trigger Crash"),
+        ),
+      );
+    }
+
+    // --- 4. Suspense Async Resource Demo ---
+    let resource = { status: "idle", value: null, promise: null };
+    function AsyncDataView() {
+      if (resource.status === "pending") throw resource.promise;
+      if (resource.status === "ready") return h("p", null, "Resolved: ", h("strong", null, resource.value));
+      return h("p", null, "Click below to trigger an async Suspense boundary (600 ms delay).");
+    }
+
+    function SuspenseDemoCard() {
+      const [, setRev] = useState(0);
+      const triggerFetch = () => {
+        resource = { status: "pending", value: null, promise: null };
+        resource.promise = new Promise((resolve) => {
+          setTimeout(() => {
+            resource.status = "ready";
+            resource.value = `Fetched at ${new Date().toLocaleTimeString()} via Tesser Suspense!`;
+            resolve(resource.value);
+          }, 600);
+        });
+        setRev((x) => x + 1);
+      };
+      return h(
+        "section",
+        { className: "card" },
+        h("h2", null, "4. Suspense Boundary"),
+        h(
+          Suspense,
+          { fallback: h("p", null, "Loading async resource...") },
+          h(AsyncDataView, null),
+        ),
+        h("button", { onClick: triggerFetch }, "Load Async Data"),
+      );
+    }
+
+    // --- Root App ---
+    function App() {
+      const [theme, setTheme] = useState("light");
+      return h(
+        ThemeCtx.Provider,
+        { value: theme },
+        h(
+          "div",
+          { className: theme },
+          h(
+            "div",
+            { className: "row" },
+            h(
+              "button",
+              { onClick: () => setTheme((t) => (t === "light" ? "dark" : "light")) },
+              "Toggle Theme (" + theme + ")",
+            ),
+          ),
+          h(CounterCard, null),
+          h(ErrorDemoCard, null),
+          h(SuspenseDemoCard, null),
+          h(LisTableCard, null),
+        ),
+      );
+    }
+
+    // 1. Pre-render SSR HTML into #app (simulating server HTML)
+    const container = document.getElementById("app");
+    container.innerHTML = renderToString(h(App, null));
+
+    // 2. Hydrate in place with hydrateRoot (0 recreated DOM nodes!)
+    const t0 = performance.now();
+    const root = hydrateRoot(container, h(App, null), document);
+    const ms = (performance.now() - t0).toFixed(2);
+    const st = root.hydrationStats;
+    document.getElementById("hydration-banner").innerHTML =
+      `<strong>hydrateRoot() complete in ${ms} ms</strong> — ` +
+      `claimed <code>${st.claimed}</code> existing SSR DOM nodes, created <code>${st.created}</code>, ` +
+      `bound <code>${st.eventsBound}</code> event listeners.`;
+  </script>
+</body>
+</html>

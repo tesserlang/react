@@ -1,6 +1,6 @@
 # tesserlang/react
 
-A React-compatible UI library — **Virtual DOM, Hooks, O(n log n) Keyed LIS Reconciler, Context, JSX Runtime, and XSS-Safe SSR (`renderToString`)** — written in [Tesser](https://tesserlang.github.io/) (v0.9.1) with a **100% pure-safe core** (`0` `unsafe`, `0` `extern`, `{}` effects) compiling to **both JavaScript (`--target=js --emit-dts`) and native ARM64 (`--target=llvm`)**.
+A React-compatible UI library — **Virtual DOM, Hooks, O(n log n) Keyed LIS Reconciler, Context, Hydration (`hydrateRoot`), `ErrorBoundary`, `Suspense`, Streaming SSR (`renderToReadableStream`), JSX Runtime, and XSS-Safe SSR (`renderToString`)** — written in [Tesser](https://tesserlang.github.io/) with a **100% pure-safe core** (`0` `unsafe`, `0` `extern`, `{}` effects) compiling to **both browser-ready ES2022 JavaScript (`--target=js --lib`, zero `node:*` imports) and native ARM64 (`--target=llvm`)**.
 
 ## Architecture
 
@@ -11,29 +11,32 @@ A React-compatible UI library — **Virtual DOM, Hooks, O(n log n) Keyed LIS Rec
   - `src/core/lis.tsr` — O(n log n) Longest Increasing Subsequence (`compute_lis_indices`) for theoretical-minimum keyed DOM moves.
   - `src/core/hooks.tsr` — Component instance slab and Hooks state store (`useState`, `useReducer`, `useRef`, `useMemo`, `useCallback`, `useEffect`, `useLayoutEffect`, `useContext`, dirty batch queue, unmount cleanups).
   - `src/core/reconciler.tsr` — Pure-safe VDOM tree reconciler (prop diffing, prefix/suffix trim + keyed LIS middle diff, Fragment flattening, effect-free component work trampoline).
-  - `src/core/ssr.tsr` — React-compatible `renderToString` & `renderToStaticMarkup` with byte-for-byte React 19.3.1 HTML parity, XSS escaping, void tags, attribute normalization, and `<!-- -->` hydration markers.
+  - `src/core/ssr.tsr` — React-compatible `renderToString` & `renderToStaticMarkup` with byte-for-byte React 19.3.1 HTML parity, XSS escaping, fast void-tag/name validation, attribute normalization, and `<!-- -->` hydration markers.
 - **Quarantined JS/DOM Bridge (`react.dom_abi` + `js/`)** — `allow_unsafe = true`, `allow_extern = ["js"]` (only 10 `unsafe` blocks, 5 `extern "js"` imports):
   - `src/dom_abi/runtime.tsr` — Depth-first component expansion, effect/layout-effect flush ordering, dirty re-render scheduler, and zero-clone SSR fast path.
-  - `js/dom_host.mjs` — Thin browser/Node DOM patch applier and JS value/event registry.
-  - `js/index.mjs` & `js/jsx-runtime.mjs` — Drop-in React API (`createElement`, `Fragment`, `createRoot`, `flushSync`, all core hooks, `createContext`, `renderToString`) + React 17+ automatic JSX runtime.
+  - `js/dom_host.mjs` — Thin browser/Node DOM patch applier, in-place SSR hydration cursor (`beginHydration` / `endHydration`), and JS value/event registry.
+  - `js/index.mjs` & `js/jsx-runtime.mjs` — Drop-in React API (`createElement`, `Fragment`, `createRoot`, `hydrateRoot`, `ErrorBoundary`, `Suspense`, `flushSync`, all core hooks, `createContext`, `renderToString`, `renderToStaticMarkup`, `renderToReadableStream`) + React 17+ automatic JSX runtime.
+  - `examples/browser-demo.html` — Zero-bundler native ESM browser demo exercising `hydrateRoot`, `useState`/`useContext`, 1,000-row LIS swap, `ErrorBoundary`, and `Suspense`.
 
-## Verification & Benchmarks (Apple Silicon ARM64, Tesser v0.9.1, Node 22)
+## Verification & Benchmarks (Apple Silicon ARM64, Node 22, Tesser PR #127)
 
 - **`tesser verify --human .`:** VERIFIED — **160/160 Tier-1 witnesses**, 5 pure core modules (0 `unsafe`, 0 `extern`, `{}` effects), 1 quarantined `react.dom_abi` (10 `unsafe` blocks).
-- **Dual-backend tests:** `tesser test --target=llvm .` (5/5 PASS), `tesser test --target=js .` (5/5 PASS), `node tests/test_react_compat.mjs` (7/7 suites PASS — including 1,000-row keyed LIS swap with **0 creates, 0 removes, and 2 DOM moves**).
-- **Compile times:** `--target=js --emit-dts` builds `tesser_react.mjs` + `tesser_react.d.ts` (18 KB) in **15.6 ms**; `--target=llvm` native binary (68 KB) builds in **129 ms**.
+- **Tests:** `tesser test --target=llvm src/core/*.tsr` (5/5 PASS), `node tests/test_react_compat.mjs` (**11/11 suites PASS** — covering DOM, Hooks, Context, 1,000-row LIS keyed swap with **0 creates, 0 removes, 2 DOM moves**, `hydrateRoot` in-place claiming with **0 creates, 0 inserts**, `ErrorBoundary` client + SSR recovery, `Suspense`, and `renderToReadableStream` out-of-order streaming chunks).
+- **Bundle & compile speed:** `--target=js --lib` builds `build/tesser_react.mjs` (**102 KB unminified, 0 `node:*` imports, 0 `__callMethod`, 0 `__getField`, 0 `try/catch` in user code**) in **18 ms**.
 - **Byte-for-byte SSR parity:** 1,000-row table produces **175,229 bytes**, matching **React 19.3.1** (`175,229 bytes`) identically.
 
 | Benchmark (1,000-row table, median ms, lower is better) | React 19.3.1 | Preact | `tesserlang/react` (`--target=js`) | `tesserlang/react` (`--target=llvm`) |
 |---|---:|---:|---:|---:|
-| **SSR `renderToString` (build + render)** | 6.38 ms | 0.92 ms | **8.04 ms** | — |
-| **SSR `renderToString` (pre-built VNode tree)** | 3.12 ms | 0.59 ms | **6.60 ms** | **2.22 ms** *(1.41× faster than React 19)* |
-| **DOM Create + Unmount 1,000 rows** | — | — | **12.01 ms** | — |
-| **DOM Update every 10th row (100 rows)** | — | — | **10.85 ms** | — |
-| **DOM Swap row 1 ↔ 998 (LIS: 2 moves)** | — | — | **11.18 ms** | — |
+| **SSR `renderToString` (build + render)** | 6.64 ms | 0.93 ms | **2.01 ms** *(3.31× faster than React 19)* | — |
+| **SSR `renderToString` (pre-built VNode tree)** | 3.30 ms | 0.61 ms | **1.07 ms** *(3.07× faster than React 19)* | **1.45 ms** *(0.30 ms pure byte-scan)* |
+| **DOM Create + Unmount 1,000 rows** | — | — | **7.69 ms** | — |
+| **DOM Update every 10th row (100 rows)** | — | — | **3.11 ms** | — |
+| **DOM Swap row 1 ↔ 998 (LIS: 2 moves)** | — | — | **3.30 ms** | — |
 
-## Building & Testing
+## Building, Testing & Browser Demo
 
 ```sh
 make all
+# Serve the repo root and open examples/browser-demo.html (no bundler required):
+python3 -m http.server 8080
 ```
