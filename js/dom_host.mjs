@@ -12,6 +12,40 @@ let flushCallback = null;
 let flushScheduled = false;
 let syncFlushing = false;
 
+// Hydration state (active only during hydrateRoot initial pass)
+let hydratingRootId = null;
+let hydrateCursors = null; // Map<domId, { nodes: Node[], idx: number }>
+let hydrateStats = null;   // { claimed: number, created: number, textClaimed: number, eventsBound: number }
+
+export function beginHydration(rootDomId) {
+  hydratingRootId = rootDomId;
+  hydrateCursors = new Map();
+  hydrateStats = { claimed: 0, created: 0, textClaimed: 0, eventsBound: 0 };
+}
+
+export function endHydration() {
+  const stats = hydrateStats;
+  hydratingRootId = null;
+  hydrateCursors = null;
+  hydrateStats = null;
+  return stats;
+}
+
+function getHydrateCursor(parentDomId) {
+  let cur = hydrateCursors.get(parentDomId);
+  if (!cur) {
+    const parent = domNodes.get(parentDomId);
+    const list = parent && parent.childNodes ? Array.from(parent.childNodes) : [];
+    cur = { nodes: list, idx: 0 };
+    hydrateCursors.set(parentDomId, cur);
+  }
+  // Skip SSR hydration comment markers (`<!-- -->`, `<!--$-->`, etc.)
+  while (cur.idx < cur.nodes.length && cur.nodes[cur.idx].nodeType === 8) {
+    cur.idx++;
+  }
+  return cur;
+}
+
 export function setDocument(doc) {
   activeDoc = doc;
 }
@@ -63,10 +97,15 @@ export function flushNow() {
 
 // --- Exports called directly by Tesser `extern "js" from "./dom_host.mjs"` ---
 
+let _componentInvoker = null;
+export function setComponentInvoker(fn) {
+  _componentInvoker = fn;
+}
+
 export function host_invoke_component(fn_id, props_id) {
   const fn = compFnById[fn_id];
   const props = jsVals[props_id] || {};
-  const res = fn(props);
+  const res = _componentInvoker ? _componentInvoker(fn, props) : fn(props);
   // Normalize null / undefined / boolean / string / number / array returns via registered normalizer
   return _vnodeNormalizer(res);
 }
@@ -109,17 +148,66 @@ export function host_run_effect(effect_id) {
 
 export function host_apply_ops(ops) {
   const doc = activeDoc;
+  const isHydrating = hydratingRootId !== null;
+  let childParent = null;
+  let claimedIds = null;
+  if (isHydrating) {
+    childParent = new Map();
+    claimedIds = new Set();
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.__tag === "AppendChild" || op.__tag === "InsertBefore") {
+        childParent.set(op.__args[1], op.__args[0]);
+      }
+    }
+  }
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     const tag = op.__tag;
     const a = op.__args;
     switch (tag) {
       case "CreateEl": {
+        if (isHydrating) {
+          const pid = childParent.get(a[0]);
+          if (pid !== undefined) {
+            const cur = getHydrateCursor(pid);
+            const candidate = cur.idx < cur.nodes.length ? cur.nodes[cur.idx] : null;
+            if (
+              candidate &&
+              candidate.nodeType === 1 &&
+              String(candidate.tagName).toLowerCase() === String(a[1]).toLowerCase()
+            ) {
+              cur.idx++;
+              domNodes.set(a[0], candidate);
+              claimedIds.add(a[0]);
+              hydrateStats.claimed++;
+              break;
+            }
+          }
+          hydrateStats.created++;
+        }
         const el = doc.createElement(a[1]);
         domNodes.set(a[0], el);
         break;
       }
       case "CreateText": {
+        if (isHydrating) {
+          const pid = childParent.get(a[0]);
+          if (pid !== undefined) {
+            const cur = getHydrateCursor(pid);
+            const candidate = cur.idx < cur.nodes.length ? cur.nodes[cur.idx] : null;
+            if (candidate && candidate.nodeType === 3) {
+              cur.idx++;
+              if (candidate.data !== a[1]) candidate.data = a[1];
+              domNodes.set(a[0], candidate);
+              claimedIds.add(a[0]);
+              hydrateStats.claimed++;
+              hydrateStats.textClaimed++;
+              break;
+            }
+          }
+          hydrateStats.created++;
+        }
         const tn = doc.createTextNode(a[1]);
         domNodes.set(a[0], tn);
         break;
@@ -128,6 +216,9 @@ export function host_apply_ops(ops) {
         const el = domNodes.get(a[0]);
         if (el) {
           const name = a[1] === "className" ? "class" : a[1] === "htmlFor" ? "for" : a[1];
+          if (isHydrating && claimedIds.has(a[0]) && typeof el.getAttribute === "function" && el.getAttribute(name) === a[2]) {
+            break;
+          }
           el.setAttribute(name, a[2]);
         }
         break;
@@ -176,6 +267,7 @@ export function host_apply_ops(ops) {
           if (typeof fn === "function") {
             el.addEventListener(a[1], fn);
             map.set(a[1], fn);
+            if (isHydrating) hydrateStats.eventsBound++;
           }
         }
         break;
@@ -198,12 +290,14 @@ export function host_apply_ops(ops) {
         break;
       }
       case "AppendChild": {
+        if (isHydrating && claimedIds.has(a[1])) break;
         const parent = domNodes.get(a[0]);
         const child = domNodes.get(a[1]);
         if (parent && child) parent.appendChild(child);
         break;
       }
       case "InsertBefore": {
+        if (isHydrating && claimedIds.has(a[1])) break;
         const parent = domNodes.get(a[0]);
         const child = domNodes.get(a[1]);
         const ref = a[2] >= 0 ? domNodes.get(a[2]) : null;

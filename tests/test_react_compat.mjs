@@ -4,7 +4,10 @@ import assert from "node:assert/strict";
 import {
   createElement as h,
   Fragment,
+  ErrorBoundary,
+  Suspense,
   createRoot,
+  hydrateRoot,
   flushSync,
   useState,
   useReducer,
@@ -17,6 +20,7 @@ import {
   useContext,
   renderToString,
   renderToStaticMarkup,
+  renderToReadableStream,
 } from "../js/index.mjs";
 import { jsx, jsxs } from "../js/jsx-runtime.mjs";
 
@@ -39,6 +43,14 @@ class MockText extends MockNode {
   get data() { return this._data; }
   set data(v) { this._data = String(v); this.ownerDocument.stats.setText++; }
   toHTML() { return this._data; }
+}
+
+class MockComment extends MockNode {
+  constructor(data, doc) {
+    super(8, doc);
+    this.data = String(data);
+  }
+  toHTML() { return `<!--${this.data}-->`; }
 }
 
 class MockElement extends MockNode {
@@ -110,7 +122,7 @@ class MockDocument {
   createTextNode(t) { this.stats.createTexts++; return new MockText(t, this); }
 }
 
-function runTests() {
+async function runTests() {
   const doc = new MockDocument();
 
   // 1. Mount, className/htmlFor/style/boolean/Fragment
@@ -341,7 +353,195 @@ function runTests() {
     console.log("  PASS: test_ssr_renderToString_xss_and_jsx_runtime");
   }
 
-  console.log("ALL 7 REACT COMPATIBILITY + HOOKS + LIS + SSR + JSX SUITES PASSED!");
+  // 8. hydrateRoot: claims existing SSR DOM in place (0 creates, 0 inserts, binds events & diffs live)
+  {
+    const doc = new MockDocument();
+    const container = doc.createElement("div");
+    // Simulate SSR-rendered DOM inside container:
+    // <section class="counter"><span>Count: </span><!-- --><span>0</span><button>Inc</button></section>
+    const sec = doc.createElement("section");
+    sec.setAttribute("class", "counter");
+    const spanLbl = doc.createElement("span");
+    spanLbl.appendChild(doc.createTextNode("Count: "));
+    const cmt = new MockComment(" ", doc);
+    const spanVal = doc.createElement("span");
+    const valText = doc.createTextNode("0");
+    spanVal.appendChild(valText);
+    const btn = doc.createElement("button");
+    btn.appendChild(doc.createTextNode("Inc"));
+    sec.appendChild(spanLbl);
+    sec.appendChild(cmt);
+    sec.appendChild(spanVal);
+    sec.appendChild(btn);
+    container.appendChild(sec);
+    doc.resetStats();
+
+    function Counter() {
+      const [n, setN] = useState(0);
+      return h(
+        "section",
+        { className: "counter" },
+        h("span", null, "Count: "),
+        h("span", null, String(n)),
+        h("button", { onClick: () => setN((x) => x + 1) }, "Inc"),
+      );
+    }
+
+    const ssrHtml = renderToString(h(Counter, null));
+    assert.equal(
+      ssrHtml,
+      '<section class="counter"><span>Count: </span><span>0</span><button>Inc</button></section>',
+      "renderToString must support stateful components using useState"
+    );
+
+    const root = hydrateRoot(container, h(Counter, null), doc);
+    assert.equal(root.hydrationStats.created, 0, "hydration must not recreate matching SSR nodes");
+    assert.equal(root.hydrationStats.claimed, 7, "should claim section + 2 spans + button + 3 text nodes");
+    assert.equal(root.hydrationStats.eventsBound, 1, "should bind onClick during hydration");
+    assert.equal(doc.stats.creates, 0, "DOM createElement/createTextNode count must be 0");
+    assert.equal(doc.stats.inserts, 0, "DOM appendChild/insertBefore count must be 0");
+    assert.equal(doc.stats.setAttr, 0, "matching SSR class attribute should not be rewritten");
+
+    // Trigger click on the original SSR-hydrated button node!
+    flushSync(() => {
+      btn.dispatchEvent("click");
+    });
+    assert.equal(valText.data, "1", "clicking hydrated button must patch the exact claimed text node in place");
+    assert.strictEqual(container.childNodes[0], sec, "root section DOM identity preserved");
+    assert.strictEqual(sec.childNodes[3], btn, "button DOM identity preserved");
+    root.unmount();
+    console.log("  PASS: test_hydrateRoot_claims_existing_ssr_dom_in_place");
+  }
+
+  // 9. ErrorBoundary (client crash + onError + reset recovery + SSR fallback)
+  {
+    const doc = new MockDocument();
+    const container = doc.createElement("div");
+    const root = createRoot(container, doc);
+    let shouldCrash = true;
+    const errors = [];
+    let resetFn = null;
+
+    function Flaky() {
+      if (shouldCrash) throw new Error("render explosion");
+      return h("p", null, "Recovered cleanly");
+    }
+
+    root.render(
+      h(
+        ErrorBoundary,
+        {
+          onError: (e) => errors.push(e.message),
+          fallback: (err, reset) => {
+            resetFn = reset;
+            return h("div", { className: "err" }, "Caught: " + err.message);
+          },
+        },
+        h(Flaky, null),
+      ),
+    );
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0], "render explosion");
+    assert.equal(container.toHTML(), '<div><div class="err">Caught: render explosion</div></div>');
+
+    // Recover via reset()
+    shouldCrash = false;
+    flushSync(() => {
+      resetFn();
+    });
+    assert.equal(container.toHTML(), "<div><p>Recovered cleanly</p></div>");
+    root.unmount();
+
+    // SSR ErrorBoundary fallback
+    const ssrErrHtml = renderToString(
+      h(
+        ErrorBoundary,
+        { fallback: (err) => h("em", null, "SSR Err: " + err.message) },
+        h(() => { throw new Error("ssr boom"); }, null),
+      ),
+    );
+    assert.equal(ssrErrHtml, "<em>SSR Err: ssr boom</em>");
+    console.log("  PASS: test_error_boundary_client_reset_and_ssr");
+  }
+
+  // 10. Suspense (catches thrown Promise, shows fallback synchronously, resolves automatically)
+  {
+    const doc = new MockDocument();
+    const container = doc.createElement("div");
+    const root = createRoot(container, doc);
+    let status = "pending";
+    let value = null;
+    let resolveData;
+    const dataPromise = new Promise((r) => { resolveData = r; });
+
+    function AsyncGreeting() {
+      if (status === "pending") throw dataPromise;
+      return h("strong", null, "Loaded: " + value);
+    }
+
+    root.render(
+      h(
+        Suspense,
+        { fallback: h("span", { className: "loading" }, "Loading...") },
+        h(AsyncGreeting, null),
+      ),
+    );
+    assert.equal(container.toHTML(), '<div><span class="loading">Loading...</span></div>');
+
+    status = "done";
+    value = "Tesser v0.9.2";
+    resolveData(value);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(container.toHTML(), "<div><strong>Loaded: Tesser v0.9.2</strong></div>");
+    root.unmount();
+    console.log("  PASS: test_suspense_fallback_and_async_resolution");
+  }
+
+  // 11. Streaming SSR (`renderToReadableStream` with Suspense shell + out-of-order swap chunk)
+  {
+    let done = false;
+    let resolveAsync;
+    const p = new Promise((r) => { resolveAsync = r; });
+
+    function SlowPanel() {
+      if (!done) throw p;
+      return h("p", { className: "done" }, "Streamed payload!");
+    }
+
+    const stream = await renderToReadableStream(
+      h(
+        "main",
+        null,
+        h("h1", null, "Shell Header"),
+        h(Suspense, { fallback: h("span", null, "Pending...") }, h(SlowPanel, null)),
+      ),
+    );
+    const reader = stream.getReader();
+    const dec = new TextDecoder();
+
+    // First chunk is the immediate shell BEFORE the promise resolves!
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    const shellText = dec.decode(first.value);
+    assert.ok(shellText.includes("<h1>Shell Header</h1>"), "shell should include sync header");
+    assert.ok(shellText.includes('<template id="B:0"></template><span>Pending...</span>'), "shell should include Suspense boundary + fallback");
+
+    // Now resolve the async data and drain remaining chunks
+    done = true;
+    resolveAsync();
+    let rest = "";
+    while (true) {
+      const { value, done: isDone } = await reader.read();
+      if (isDone) break;
+      rest += dec.decode(value);
+    }
+    await stream.allReady;
+    assert.ok(rest.includes("function __tsrSwap"), "stream should include swap bootstrap script");
+    assert.ok(rest.includes('<div hidden id="S:0"><p class="done">Streamed payload!</p></div><script>__tsrSwap(0)</script>'), "stream should include resolved Suspense swap chunk");
+    console.log("  PASS: test_streaming_ssr_renderToReadableStream");
+  }
+
+  console.log("ALL 11 REACT COMPATIBILITY + HOOKS + LIS + SSR + HYDRATION + SUSPENSE + STREAMING SUITES PASSED!");
 }
 
 runTests();
