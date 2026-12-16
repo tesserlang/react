@@ -296,19 +296,32 @@ export function createElement(type, props) {
       const v = props[k];
       if (v === undefined || v === null) continue;
       if (tsrProps === EMPTY_ARR) tsrProps = [];
-      const c0 = k.charCodeAt(0);
-      if (c0 === 111 && k.length > 2 && k.charCodeAt(1) === 110 && typeof v === "function") {
+      if (typeof v === "string") {
+        if (k === "className") {
+          tsrProps.push(mkProp(_PROP_ATTR, "class", v, false, -1));
+        } else if (k === "htmlFor") {
+          tsrProps.push(mkProp(_PROP_ATTR, "for", v, false, -1));
+        } else if (k === "style") {
+          tsrProps.push(mkProp(_PROP_STYLE, "style", v, false, -1));
+        } else if (k === "value" || k === "defaultValue") {
+          tsrProps.push(mkProp(_PROP_VALUE, "value", v, false, -1));
+        } else if (BOOL_PROPS.has(k)) {
+          tsrProps.push(mkProp(_PROP_BOOL, k.toLowerCase(), "", Boolean(v), -1));
+        } else {
+          tsrProps.push(mkProp(_PROP_ATTR, k, v, false, -1));
+        }
+      } else if (typeof v === "function" && k.length > 2 && k.charCodeAt(0) === 111 && k.charCodeAt(1) === 110) {
         tsrProps.push(mkProp(_PROP_EVENT, k.slice(2).toLowerCase(), "", false, allocVal(v)));
       } else if (k === "style") {
         tsrProps.push(mkProp(_PROP_STYLE, "style", styleObjToCss(v), false, -1));
       } else if (k === "dangerouslySetInnerHTML" && v && typeof v.__html === "string") {
         tsrProps.push(mkProp(_PROP_HTML, "", v.__html, false, -1));
       } else if (k === "value" || k === "defaultValue") {
-        tsrProps.push(mkProp(_PROP_VALUE, "value", typeof v === "string" ? v : String(v), false, -1));
+        tsrProps.push(mkProp(_PROP_VALUE, "value", String(v), false, -1));
       } else if (typeof v === "boolean" || BOOL_PROPS.has(k)) {
         tsrProps.push(mkProp(_PROP_BOOL, k.toLowerCase(), "", Boolean(v), -1));
       } else {
-        tsrProps.push(mkProp(_PROP_ATTR, k, typeof v === "string" ? v : String(v), false, -1));
+        tsrProps.push(mkProp(_PROP_ATTR, k, String(v), false, -1));
       }
     }
   }
@@ -323,7 +336,11 @@ export function createElement(type, props) {
     else { ch = []; normalizeChildren(c, ch); }
   } else if (argLen > 3) {
     ch = [];
-    for (let i = 2; i < argLen; i++) normalizeChildren(arguments[i], ch);
+    for (let i = 2; i < argLen; i++) {
+      const c = arguments[i];
+      if (c != null && typeof c === "object" && c.__enum === "VNode") ch.push(c);
+      else normalizeChildren(c, ch);
+    }
   } else if (props != null && props.children !== undefined) {
     const c = props.children;
     if (c == null || c === false || c === true) ch = EMPTY_ARR;

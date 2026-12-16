@@ -16,6 +16,7 @@ use react.core.reconciler.{
 }
 use react.core.ssr.{
   render_to_string, render_to_static_markup, push_escaped_html, is_void_tag,
+  is_safe_html_name, normalize_attr_name,
 }
 use react.core.vnode.{PROP_ATTR, PROP_BOOL, PROP_STYLE, PROP_HTML, PROP_VALUE}
 
@@ -246,76 +247,96 @@ pub fn rt_ctx_pop(rec: mut Reconciler) {
 pub fn rt_ctx_read(rec: rd Reconciler, ctx_id: Int, default_val_id: Int) -> Int =
   ctx_read(rec.hooks, ctx_id, default_val_id)
 
-// --- Streaming SSR (zero VNode cloning; expands VNode.Comp inline directly into StrBuf!) ---
+// --- Single-pass Streaming SSR (zero pre-pass, zero VNode cloning; expands VNode.Comp inline!) ---
 
-fn ssr_has_comp(v: rd VNode) -> Bool = match v {
-  VNode.Comp(_, _, _) => true,
-  VNode.Fragment(_, ch) => {
-    let mut i = 0
-    let mut found = false
-    while not found and i < ch.len {
-      if ssr_has_comp(ch[i]) { found = true }
-      i += 1
-    }
-    found
-  },
-  VNode.Element(_, _, _, ch) => {
-    let mut i = 0
-    let mut found = false
-    while not found and i < ch.len {
-      if ssr_has_comp(ch[i]) { found = true }
-      i += 1
-    }
-    found
-  },
-  _ => false,
-}
-
-fn expand_ssr_vnode(v: rd VNode) -> VNode = match v {
-  VNode.Empty => VNode.Empty,
-  VNode.Text(s) => VNode.Text(s),
-  VNode.Comp(fn_id, _, props_id) => {
-    let rendered = unsafe { host_invoke_component(fn_id, props_id) }
-    expand_ssr_vnode(rendered)
-  },
-  VNode.Fragment(k, children) => {
-    let out: mut Vec[VNode] = []
-    let mut i = 0
-    while i < children.len {
-      out.push(expand_ssr_vnode(children[i]))
-      i += 1
-    }
-    VNode.Fragment(k, out)
-  },
-  VNode.Element(tag, key, props, children) => {
-    let out: mut Vec[VNode] = []
-    let mut i = 0
-    while i < children.len {
-      out.push(expand_ssr_vnode(children[i]))
-      i += 1
-    }
-    let pout: mut Vec[Prop] = []
-    let mut pi = 0
-    while pi < props.len {
-      pout.push(props[pi])
-      pi += 1
-    }
-    VNode.Element(tag, key, pout, out)
-  },
+fn rt_render_node_into(out: mut StrBuf, node: rd VNode, hydration_markers: Bool, prev_was_text: Bool) -> Bool {
+  match node {
+    VNode.Empty => prev_was_text,
+    VNode.Text(s) => {
+      if hydration_markers and prev_was_text {
+        out.push_str("<!-- -->")
+      }
+      push_escaped_html(out, s)
+      true
+    },
+    VNode.Fragment(_, children) => {
+      let mut pt = prev_was_text
+      let mut i = 0
+      while i < children.len {
+        pt = rt_render_node_into(out, children[i], hydration_markers, pt)
+        i += 1
+      }
+      pt
+    },
+    VNode.Element(tag, _, props, children) => {
+      if is_safe_html_name(tag) {
+        out.push_str("<")
+        out.push_str(tag)
+        let mut raw_html = ""
+        let mut has_raw_html = false
+        let mut pi = 0
+        while pi < props.len {
+          let p = props[pi]
+          if p.kind == PROP_ATTR or p.kind == PROP_STYLE or p.kind == PROP_VALUE {
+            let aname = normalize_attr_name(p.name)
+            if is_safe_html_name(aname) {
+              out.push_str(" ")
+              out.push_str(aname)
+              out.push_str("=\"")
+              push_escaped_html(out, p.val)
+              out.push_str("\"")
+            }
+          } else if p.kind == PROP_BOOL {
+            if p.bool_val {
+              let aname = normalize_attr_name(p.name)
+              if is_safe_html_name(aname) {
+                out.push_str(" ")
+                out.push_str(aname)
+                out.push_str("=\"\"")
+              }
+            }
+          } else if p.kind == PROP_HTML {
+            raw_html = p.val
+            has_raw_html = true
+          }
+          pi += 1
+        }
+        if is_void_tag(tag) {
+          out.push_str("/>")
+        } else {
+          out.push_str(">")
+          if has_raw_html {
+            out.push_str(raw_html)
+          } else {
+            let mut pt = false
+            let mut ci = 0
+            while ci < children.len {
+              pt = rt_render_node_into(out, children[ci], hydration_markers, pt)
+              ci += 1
+            }
+          }
+          out.push_str("</")
+          out.push_str(tag)
+          out.push_str(">")
+        }
+      }
+      false
+    },
+    VNode.Comp(fn_id, _, props_id) => {
+      let rendered = unsafe { host_invoke_component(fn_id, props_id) }
+      rt_render_node_into(out, rendered, hydration_markers, prev_was_text)
+    },
+  }
 }
 
 pub fn rt_render_to_string(v: rd VNode) -> Str {
-  if not ssr_has_comp(v) {
-    return render_to_string(v)
-  }
-  let expanded = expand_ssr_vnode(v)
-  render_to_string(expanded)
+  let buf: mut StrBuf = StrBuf.with_capacity(4096)
+  let _ = rt_render_node_into(buf, v, true, false)
+  buf.take_str()
 }
 
 pub fn rt_render_to_static_markup(v: rd VNode) -> Str {
-  if not ssr_has_comp(v) {
-    return render_to_static_markup(v)
-  }
-  let expanded = expand_ssr_vnode(v)
-  render_to_static_markup(expanded)
+  let buf: mut StrBuf = StrBuf.with_capacity(4096)
+  let _ = rt_render_node_into(buf, v, false, false)
+  buf.take_str()
 }

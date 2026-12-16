@@ -10,28 +10,10 @@ use react.core.vnode.{
 }
 
 /// HTML5 void elements that must not emit a closing tag.
-pub fn is_void_tag(tag: Str) -> Bool {
-  let n = tag.len
-  if n < 2 or n > 6 {
-    return false
-  }
-  let b0 = tag.byte_at(0)
-  if n == 2 {
-    return tag == "br" or tag == "hr"
-  }
-  if n == 3 {
-    return (b0 == 105 and tag == "img") or (b0 == 99 and tag == "col") or (b0 == 119 and tag == "wbr")
-  }
-  if n == 4 {
-    return (b0 == 97 and tag == "area") or (b0 == 98 and tag == "base") or
-      (b0 == 108 and tag == "link") or (b0 == 109 and tag == "meta")
-  }
-  if n == 5 {
-    return (b0 == 105 and tag == "input") or (b0 == 101 and tag == "embed") or
-      (b0 == 112 and tag == "param") or (b0 == 116 and tag == "track")
-  }
-  b0 == 115 and tag == "source"
-}
+pub fn is_void_tag(tag: Str) -> Bool =
+  tag == "area" or tag == "base" or tag == "br" or tag == "col" or tag == "embed" or
+    tag == "hr" or tag == "img" or tag == "input" or tag == "link" or tag == "meta" or
+    tag == "param" or tag == "source" or tag == "track" or tag == "wbr"
 
 /// Escapes HTML text/attribute bytes (`&`, `<`, `>`, `"`, `'`) into `out`,
 /// fast-pathing clean strings in bulk without allocating or per-byte looping when clean.
@@ -75,32 +57,16 @@ pub fn push_escaped_html(out: mut StrBuf, s: Str) {
 }
 
 /// Validates an HTML tag or attribute name against XSS injection
-/// (rejects empty names, ASCII control chars / whitespace, `>`, `<`, `/`, `"`, `'`, `=`).
-fn is_safe_html_name(name: Str) -> Bool {
-  if name == "td" or name == "tr" or name == "div" or name == "span" or name == "class" or
-     name == "id" or name == "a" or name == "p" or name == "li" or name == "ul" or
-     name == "href" or name == "style" or name == "type" or name == "value" or name == "name" or
-     name == "th" or name == "tbody" or name == "thead" or name == "table" or name == "button" or
-     name == "input" or name == "section" or name == "label" or name == "br" or name == "img" {
-    return true
-  }
-  let n = name.len
-  if n == 0 { return false }
-  let mut i = 0
-  while i < n {
-    let b = name.byte_at(i)
-    if b < 97 or b > 122 {
-      if b <= 32 or b == 34 or b == 39 or b == 47 or b == 60 or b == 61 or b == 62 {
-        return false
-      }
-    }
-    i += 1
-  }
-  true
-}
+/// (rejects empty names, whitespace, `>`, `<`, `/`, `"`, `'`, `=`).
+pub fn is_safe_html_name(name: Str) -> Bool =
+  name != "" and
+    not name.contains(" ") and not name.contains("<") and not name.contains(">") and
+    not name.contains("\"") and not name.contains("'") and not name.contains("/") and
+    not name.contains("=") and not name.contains("\n") and not name.contains("\r") and
+    not name.contains("\t")
 
 /// Normalizes React JSX attribute aliases (`className` -> `class`, `htmlFor` -> `for`).
-fn normalize_attr_name(name: Str) -> Str =
+pub fn normalize_attr_name(name: Str) -> Str =
   if name == "className" {
     "class"
   } else if name == "htmlFor" {
