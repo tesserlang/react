@@ -10,41 +10,60 @@ use react.core.vnode.{
 }
 
 /// HTML5 void elements that must not emit a closing tag.
-pub fn is_void_tag(tag: Str) -> Bool =
-  tag == "area" or tag == "base" or tag == "br" or tag == "col" or tag == "embed" or
-    tag == "hr" or tag == "img" or tag == "input" or tag == "link" or tag == "meta" or
-    tag == "param" or tag == "source" or tag == "track" or tag == "wbr"
+pub fn is_void_tag(tag: Str) -> Bool {
+  let n = tag.len
+  if n < 2 or n > 6 {
+    return false
+  }
+  let b0 = tag.byte_at(0)
+  if n == 2 {
+    return tag == "br" or tag == "hr"
+  }
+  if n == 3 {
+    return (b0 == 105 and tag == "img") or (b0 == 99 and tag == "col") or (b0 == 119 and tag == "wbr")
+  }
+  if n == 4 {
+    return (b0 == 97 and tag == "area") or (b0 == 98 and tag == "base") or
+      (b0 == 108 and tag == "link") or (b0 == 109 and tag == "meta")
+  }
+  if n == 5 {
+    return (b0 == 105 and tag == "input") or (b0 == 101 and tag == "embed") or
+      (b0 == 112 and tag == "param") or (b0 == 116 and tag == "track")
+  }
+  b0 == 115 and tag == "source"
+}
 
 /// Escapes HTML text/attribute bytes (`&`, `<`, `>`, `"`, `'`) into `out`,
-/// fast-pathing clean strings (90%+ of real HTML text & attributes) in bulk.
+/// fast-pathing clean strings in bulk without allocating or per-byte looping when clean.
 pub fn push_escaped_html(out: mut StrBuf, s: Str) {
   if not s.contains("&") and not s.contains("<") and not s.contains(">") and
      not s.contains("\"") and not s.contains("'") {
     out.push_str(s)
     return
   }
-  let bs = s.bytes()
-  let n = bs.len
+  let n = s.len
   let mut run_start = 0
   let mut i = 0
   while i < n {
-    let b = bs[i]
-    if b == 38u8 or b == 60u8 or b == 62u8 or b == 34u8 or b == 39u8 {
-      if i > run_start {
-        out.push_str_range(s, run_start, i)
+    let b = s.byte_at(i)
+    if b <= 62 {
+      if b == 38 or b == 60 or b == 62 or b == 34 or b == 39 {
+        if i > run_start {
+          out.push_str_range(s, run_start, i)
+        }
+        if b == 38 {
+          out.push_str("&amp;")
+        } else if b == 60 {
+          out.push_str("&lt;")
+        } else if b == 62 {
+          out.push_str("&gt;")
+        } else if b == 34 {
+          out.push_str("&quot;")
+        } else {
+          out.push_str("&#x27;")
+        }
+        run_start = i + 1
       }
-      if b == 38u8 {
-        out.push_str("&amp;")
-      } else if b == 60u8 {
-        out.push_str("&lt;")
-      } else if b == 62u8 {
-        out.push_str("&gt;")
-      } else if b == 34u8 {
-        out.push_str("&quot;")
-      } else {
-        out.push_str("&#x27;")
-      }
-      run_start = i + 1
     }
     i += 1
   }
@@ -55,13 +74,29 @@ pub fn push_escaped_html(out: mut StrBuf, s: Str) {
   }
 }
 
-/// Validates an HTML tag or attribute name against XSS injection (rejects whitespace, `>`, `<`, `/`, `"`, `'`, `=`).
+/// Validates an HTML tag or attribute name against XSS injection
+/// (rejects empty names, ASCII control chars / whitespace, `>`, `<`, `/`, `"`, `'`, `=`).
 fn is_safe_html_name(name: Str) -> Bool {
-  if name.len == 0 { return false }
-  not name.contains(" ") and not name.contains("<") and not name.contains(">") and
-    not name.contains("\"") and not name.contains("'") and not name.contains("/") and
-    not name.contains("=") and not name.contains("\n") and not name.contains("\r") and
-    not name.contains("\t")
+  if name == "td" or name == "tr" or name == "div" or name == "span" or name == "class" or
+     name == "id" or name == "a" or name == "p" or name == "li" or name == "ul" or
+     name == "href" or name == "style" or name == "type" or name == "value" or name == "name" or
+     name == "th" or name == "tbody" or name == "thead" or name == "table" or name == "button" or
+     name == "input" or name == "section" or name == "label" or name == "br" or name == "img" {
+    return true
+  }
+  let n = name.len
+  if n == 0 { return false }
+  let mut i = 0
+  while i < n {
+    let b = name.byte_at(i)
+    if b < 97 or b > 122 {
+      if b <= 32 or b == 34 or b == 39 or b == 47 or b == 60 or b == 61 or b == 62 {
+        return false
+      }
+    }
+    i += 1
+  }
+  true
 }
 
 /// Normalizes React JSX attribute aliases (`className` -> `class`, `htmlFor` -> `for`).
@@ -154,14 +189,14 @@ pub fn render_node_into(out: mut StrBuf, node: rd VNode, hydration_markers: Bool
 
 /// Renders an expanded `VNode` tree to an HTML string with React hydration text separators (`<!-- -->`).
 pub fn render_to_string(root: rd VNode) -> Str {
-  let buf: mut StrBuf = StrBuf.new()
+  let buf: mut StrBuf = StrBuf.with_capacity(4096)
   let _ = render_node_into(buf, root, true, false)
   buf.take_str()
 }
 
 /// Renders an expanded `VNode` tree to static HTML without hydration markers.
 pub fn render_to_static_markup(root: rd VNode) -> Str {
-  let buf: mut StrBuf = StrBuf.new()
+  let buf: mut StrBuf = StrBuf.with_capacity(4096)
   let _ = render_node_into(buf, root, false, false)
   buf.take_str()
 }
